@@ -1,0 +1,144 @@
+"""Pruebas con un grandMA2 simulado. Uso: python3 -m unittest discover pruebas"""
+import hashlib, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, unittest, urllib.error, urllib.request
+
+RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CODIGO = open(os.path.join(RAIZ, "luces.py"), encoding="utf-8").read()
+
+
+class Consola:
+    def __init__(self):
+        self.recibido, self.conexiones = [], []
+        self.s = socket.socket()
+        self.s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.s.bind(("127.0.0.1", 30000))
+        self.s.listen()
+        threading.Thread(target=self._aceptar, daemon=True).start()
+
+    def _aceptar(self):
+        while True:
+            try:
+                c, _ = self.s.accept()
+            except OSError:
+                return
+            self.conexiones.append(c)
+            threading.Thread(target=self._atender, args=(c,), daemon=True).start()
+
+    def _atender(self, c):
+        try:
+            for l in c.makefile(encoding="utf-8"):
+                self.recibido.append(l.strip())
+                c.sendall(b"Logged in as User 'frank'\r\n" if l.startswith("Login") else b"ok\r\n")
+        except OSError:
+            pass
+
+
+class Pruebas(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ma = Consola()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.ma.s.close()
+
+    def abrir(self, **extra):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        env = dict(os.environ, LUCES_SIN_NAVEGADOR="1", LUCES_PUERTO="0",
+                   LUCES_CONFIG=os.path.join(self.tmp, "c.json"), **extra)
+        self.p = subprocess.Popen([sys.executable, os.path.join(RAIZ, "luces.py")], env=env, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(self.p.stdout.close)
+        self.addCleanup(self.p.wait)
+        self.addCleanup(self.p.kill)
+        self.url = "http://127.0.0.1:%s" % self.p.stdout.readline().split()[1]
+        self.web = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.leer_token()
+
+    def leer_token(self):
+        self.token = re.search(r'TOKEN="([^"]+)"', self.web.open(self.url).read().decode()).group(1)
+
+    def api(self, ruta, datos=None, **cab):
+        r = urllib.request.Request(self.url + "/api/" + ruta, None if datos is None else json.dumps(datos).encode(),
+                                   dict({"X-Luces": self.token}, **cab))
+        return json.load(self.web.open(r))
+
+    def conectar(self):
+        r = self.api("conectar", {"ip": "127.0.0.1", "usuario": "frank", "clave": "secreta9"})
+        self.assertTrue(r["ok"], r)
+        self.ma.recibido.clear()
+
+    def espera(self, f, seg=8):
+        fin = time.time() + seg
+        while time.time() < fin:
+            if f():
+                return
+            time.sleep(0.1)
+        self.fail("No pasó a tiempo. Recibido: %s" % self.ma.recibido)
+
+    def test_seguridad(self):
+        self.abrir()
+        for cab in ({"X-Luces": "mal"}, {"Host": "otro.com"}):
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                self.api("cmd", {"cmd": "x"}, **cab)
+            self.assertEqual(e.exception.code, 403)
+            e.exception.close()
+        self.conectar()
+        self.assertNotIn("secreta9", open(os.path.join(self.tmp, "c.json")).read())
+        self.assertNotIn("secreta9", json.dumps(self.api("estado?desde=0")))
+
+    def test_boton_normal(self):
+        self.abrir(); self.conectar()
+        self.api("boton", {"ejec": "1.120", "abajo": True})
+        self.api("boton", {"ejec": "1.120", "abajo": False})
+        self.espera(lambda: self.ma.recibido == ["Go Executor 1.120", "Off Executor 1.120"])
+
+    def test_boton_si_la_pagina_desaparece(self):
+        self.abrir(); self.conectar()
+        self.api("boton", {"ejec": "1.120", "abajo": True})
+        self.espera(lambda: "Off Executor 1.120" in self.ma.recibido, 6)
+
+    def test_boton_si_se_cierra_la_app(self):
+        self.abrir(); self.conectar()
+        self.api("boton", {"ejec": "1.120", "abajo": True})
+        self.p.terminate()
+        self.espera(lambda: "Off Executor 1.120" in self.ma.recibido, 2)
+
+    def test_boton_con_red_caida(self):
+        self.abrir(); self.conectar()
+        self.api("boton", {"ejec": "1.120", "abajo": True})
+        self.ma.conexiones[-1].shutdown(socket.SHUT_RDWR)
+        time.sleep(0.5)
+        self.api("boton", {"ejec": "1.120", "abajo": False})
+        self.espera(lambda: self.ma.recibido[-1:] == ["Off Executor 1.120"], 12)
+
+    def publicar(self, version, malo=False):
+        d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d, True)
+        cod = re.sub(r'VERSION = "[^"]+"', 'VERSION = "%s"' % version, CODIGO, count=1).encode()
+        open(os.path.join(d, "luces.py"), "wb").write(cod)
+        json.dump({"version": version, "sha256": "0" if malo else hashlib.sha256(cod).hexdigest()}, open(os.path.join(d, "version.json"), "w"))
+        a = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, a, True)
+        return dict(LUCES_APP_DIR=a, LUCES_ACTUALIZAR_DE="file://" + d)
+
+    def test_actualiza_y_reinicia(self):
+        self.abrir(**self.publicar("99.0.0"))
+        self.espera(lambda: self.api("estado?desde=0")["lista"] == "99.0.0")
+        self.api("reiniciar", {})
+        def nueva():
+            try:
+                self.leer_token()
+                return self.api("estado?desde=0")["version"] == "99.0.0"
+            except (OSError, AttributeError):
+                return False
+        self.espera(nueva)
+
+    def test_no_instala_archivo_danado_ni_viejo(self):
+        for v, malo in (("99.0.0", True), ("0.1.0", False)):
+            env = self.publicar(v, malo)
+            self.abrir(**env)
+            self.espera(lambda: self.api("estado?desde=0")["act"])
+            self.assertEqual(self.api("estado?desde=0")["lista"], "")
+            self.assertEqual(os.listdir(env["LUCES_APP_DIR"]), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
