@@ -10,7 +10,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Pruebas
         run: python3 -W ignore -m unittest discover pruebas
       - name: Compilar

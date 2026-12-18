@@ -782,6 +782,17 @@ setInterval(sondeo,700);
 </script></body></html>"""
 
 
+class Servidor(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def server_bind(self):
+        # Sin buscar el nombre del equipo: en Mac esa consulta puede tardar muchos segundos
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.socket.bind(self.server_address)
+        self.server_address = self.socket.getsockname()
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def vigilar_padre(pid):
     """Si la app se cierra de golpe, este programa también se cierra."""
     while os.getppid() == pid:
@@ -793,10 +804,9 @@ def vigilar_padre(pid):
 def main():
     global PUERTO_WEB
     try:
-        srv = ThreadingHTTPServer(("127.0.0.1", PUERTO_WEB), Web)
+        srv = Servidor(("127.0.0.1", PUERTO_WEB), Web)
     except OSError:
         sys.exit("El puerto %d está ocupado. ¿Ya tienes Luces ADC abierto en otra ventana?" % PUERTO_WEB)
-    srv.daemon_threads = True
     PUERTO_WEB = srv.server_address[1]
     url = "http://127.0.0.1:%d" % PUERTO_WEB
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
