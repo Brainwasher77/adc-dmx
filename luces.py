@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Luces ADC: control de grandMA2 onPC desde el Mac, por Telnet (puerto 30000).
+ADC-DMX: control de grandMA2 onPC desde el Mac, por Telnet (puerto 30000).
 
-Normalmente lo abre la app «Luces ADC». También funciona solo:
+Normalmente lo abre la app «ADC-DMX». También funciona solo:
     python3 luces.py        ->  http://127.0.0.1:8765
 
-Sin librerías externas. La configuración queda en ~/.luces-adc.json
+Sin librerías externas. La configuración queda en ~/.adc-dmx.json
 La contraseña NO se guarda en disco.
 """
 import collections
@@ -24,11 +24,12 @@ import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.0.0"
-REPO = "Brainwasher77/luces-adc"
+VERSION = "3.0.1"
+REPO = "Brainwasher77/adc-dmx"
 PUERTO_WEB = int(os.environ.get("LUCES_PUERTO", "8765"))
 PUERTO_MA = 30000
-ARCHIVO = os.path.expanduser(os.environ.get("LUCES_CONFIG", "~/.luces-adc.json"))
+ARCHIVO = os.path.expanduser(os.environ.get("LUCES_CONFIG", "~/.adc-dmx.json"))
+ANTERIOR = os.path.expanduser(os.environ.get("LUCES_CONFIG_ANTERIOR", "~/.luces-adc.json"))
 TOKEN = secrets.token_urlsafe(24)
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 TIPOS_PRESET = {"2": "Posición", "3": "Gobo", "4": "Color", "5": "Beam"}
@@ -41,8 +42,11 @@ def config_vacia():
 
 def leer_config():
     conf = config_vacia()
+    ruta = ARCHIVO
+    if not os.path.exists(ruta) and os.path.exists(ANTERIOR):
+        ruta = ANTERIOR   # configuración de cuando la app se llamaba Luces ADC
     try:
-        with open(ARCHIVO, encoding="utf-8") as f:
+        with open(ruta, encoding="utf-8") as f:
             datos = json.load(f)
         conf.update({k: v for k, v in datos.items() if k in conf})
     except FileNotFoundError:
@@ -572,7 +576,7 @@ class Web(BaseHTTPRequestHandler):
 HTML = r"""<!DOCTYPE html>
 <html lang="es"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Luces ADC</title>
+<title>ADC-DMX</title>
 <style>
 :root{--f:#131110;--p:#1d1a18;--p2:#2a2522;--l:#3d3631;--t:#f3ece4;--s:#b3a79b;--a:#f2a33a;--r:#ee5a43;--v:#6cc38a}
 *{box-sizing:border-box}
@@ -640,7 +644,7 @@ form.caja label{display:grid;gap:4px;color:var(--s)}
 .bloque{padding-bottom:26px;margin-bottom:26px;border-bottom:1px solid var(--l)}
 @media(max-width:900px){.zonas{grid-template-columns:1fr}.lado{position:static}}
 </style></head><body class="des">
-<header><h1>Luces ADC</h1>
+<header><h1>ADC-DMX</h1>
 <nav><button data-s="operar">Operar</button><button data-s="zonas">Zonas</button><button data-s="consola">Comandos</button><button data-s="ajustes">Ajustes</button></nav>
 <button id="nueva" class="pri" style="display:none"></button><div id="est" role="status"><i></i><span>Sin conexión</span></div></header>
 <div id="aviso" role="alert"></div>
@@ -674,7 +678,7 @@ form.caja label{display:grid;gap:4px;color:var(--s)}
  <div class="fila"><label>Página de ejecutores <input id="pag" type="number" min="1" max="999" value="1" style="width:84px"></label><button id="bimp" class="pri">Traer del show</button><span id="impres" role="status"></span></div></div>
  <h2>Mis botones</h2><p class="nota">Cualquier comando de grandMA2, por ejemplo <code>Go Macro 1</code>. Para un ejecutor, elige el tipo y escribe su número, como <code>1.120</code>.</p>
  <div id="edfav"></div><div class="fila bloque"><button id="masfav">Agregar botón</button><button id="gfav" class="pri">Guardar botones</button></div>
- <h2>Luces ADC <span id="ver"></span></h2><p class="nota">Las versiones nuevas se bajan solas y se aplican la próxima vez que abras la app.</p>
+ <h2>ADC-DMX <span id="ver"></span></h2><p class="nota">Las versiones nuevas se bajan solas y se aplican la próxima vez que abras la app.</p>
  <div class="fila"><button id="buscar">Buscar actualización</button><span id="actmsg" role="status"></span></div>
 </section></main>
 <div id="pie"><label id="gml">Grand Master</label><div id="gm" class="fad h"></div><button id="soltar2" title="ClearAll: quita lo que pusiste en Zonas">Soltar todo</button><button id="negro"><i></i><span>Mantén para apagón</span></button></div>
@@ -806,7 +810,7 @@ def main():
     try:
         srv = Servidor(("127.0.0.1", PUERTO_WEB), Web)
     except OSError:
-        sys.exit("El puerto %d está ocupado. ¿Ya tienes Luces ADC abierto en otra ventana?" % PUERTO_WEB)
+        sys.exit("El puerto %d está ocupado. ¿Ya tienes ADC-DMX abierto en otra ventana?" % PUERTO_WEB)
     PUERTO_WEB = srv.server_address[1]
     url = "http://127.0.0.1:%d" % PUERTO_WEB
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
@@ -817,7 +821,7 @@ def main():
         threading.Thread(target=vigilar_padre, args=(int(os.environ["LUCES_PADRE"]),), daemon=True).start()
     print("PUERTO %d" % PUERTO_WEB, flush=True)
     if not os.environ.get("LUCES_SIN_NAVEGADOR"):
-        print("Luces ADC %s en %s" % (VERSION, url))
+        print("ADC-DMX %s en %s" % (VERSION, url))
         print("Deja esta ventana abierta. Para cerrar: Control + C", flush=True)
         threading.Timer(0.5, webbrowser.open, (url,)).start()
     try:

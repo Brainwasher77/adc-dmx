@@ -17,23 +17,23 @@ jobs:
         run: ./app/construir.sh
       - name: Instalar y abrir la app de verdad
         run: |
-          LUCES_ZIP="file://$PWD/dist/Luces-ADC.zip" ./instalar.sh
+          LUCES_ZIP="file://$PWD/dist/ADC-DMX.zip" ./instalar.sh
           sleep 8
           P=$(pgrep -f "Resources/luces.py")
           PUERTO=$(lsof -nP -a -p "$P" -iTCP -sTCP:LISTEN | awk 'NR==2{sub(/.*:/,"",$9);print $9}')
-          curl -fsS "http://127.0.0.1:$PUERTO/" | grep -q "<title>Luces ADC</title>"
+          curl -fsS "http://127.0.0.1:$PUERTO/" | grep -q "<title>ADC-DMX</title>"
           screencapture -x foto.png || true
-          osascript -e 'tell application id "com.brainwasher77.lucesadc" to quit' || pkill LucesADC
+          osascript -e 'tell application id "com.brainwasher77.adcdmx" to quit' || pkill ADC-DMX
           sleep 3
           if pgrep -f "luces.py"; then echo "El motor quedó abierto"; exit 1; fi
       - name: Una versión dañada vuelve a la incluida
         run: |
-          D="$HOME/Library/Application Support/Luces ADC"; mkdir -p "$D"
+          D="$HOME/Library/Application Support/ADC-DMX"; mkdir -p "$D"
           printf '\nVERSION = "98.0.0"\nraise SystemExit(1)\n' > "$D/luces.py"
-          open -a "Luces ADC"; sleep 8
+          open -a "ADC-DMX"; sleep 8
           pgrep -f "Resources/luces.py"
           grep -q 98.0.0 "$D/fallida.txt"
-          pkill LucesADC; sleep 3
+          pkill ADC-DMX; sleep 3
           if pgrep -f "luces.py"; then echo "El motor quedó abierto"; exit 1; fi
       - uses: actions/upload-artifact@v4
         if: always()
@@ -41,7 +41,7 @@ jobs:
           name: resultado
           path: |
             foto.png
-            dist/Luces-ADC.zip
+            dist/ADC-DMX.zip
       - name: Publicar versión
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -49,6 +49,6 @@ jobs:
         run: |
           grep -q "\"version\":\"${GITHUB_REF_NAME#v}\"" dist/version.json
           T="$GITHUB_REF_NAME"
-          gh release view "$T" >/dev/null 2>&1 || gh release create "$T" --draft --title "Luces ADC ${T#v}" --generate-notes
-          gh release upload "$T" dist/Luces-ADC.zip dist/luces.py dist/version.json --clobber
+          gh release view "$T" >/dev/null 2>&1 || gh release create "$T" --draft --title "ADC-DMX ${T#v}" --generate-notes
+          gh release upload "$T" dist/ADC-DMX.zip dist/luces.py dist/version.json --clobber
           gh release edit "$T" --draft=false --latest

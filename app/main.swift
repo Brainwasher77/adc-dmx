@@ -1,4 +1,4 @@
-// Luces ADC: ventana nativa. Arranca luces.py por dentro y lo cierra al salir.
+// ADC-DMX: ventana nativa. Arranca luces.py por dentro y lo cierra al salir.
 import Cocoa
 import WebKit
 
@@ -11,7 +11,7 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
     var puerto = 0
     var despierto: NSObjectProtocol?
     let carpeta = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("Luces ADC")
+        .appendingPathComponent("ADC-DMX")
     var incluido: String { Bundle.main.path(forResource: "luces", ofType: "py")! }
     var bajado: String { carpeta.appendingPathComponent("luces.py").path }
 
@@ -23,7 +23,7 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
         web.navigationDelegate = self
         ventana = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
                            styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        ventana.title = "Luces ADC"
+        ventana.title = "ADC-DMX"
         ventana.appearance = NSAppearance(named: .darkAqua)
         ventana.backgroundColor = NSColor(red: 0.075, green: 0.067, blue: 0.063, alpha: 1)
         ventana.minSize = NSSize(width: 760, height: 560)
@@ -73,7 +73,7 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
 
     func arrancar() {
         guard let py = python() else {
-            return fatal("Falta Python 3", "Abre la Terminal, escribe  xcode-select --install  y acepta. Cuando termine, abre Luces ADC otra vez.")
+            return fatal("Falta Python 3", "Abre la Terminal, escribe  xcode-select --install  y acepta. Cuando termine, abre ADC-DMX otra vez.")
         }
         let guion = elegir()
         let p = Process(), salida = Pipe()
@@ -110,7 +110,7 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
     func murio() {
         if cerrando { return }
         fallos += 1
-        if fallos > 2 { return fatal("El motor de Luces ADC se cerró", "Vuelve a abrir la app. Las luces siguen controladas desde el wing.") }
+        if fallos > 2 { return fatal("El motor de ADC-DMX se cerró", "Vuelve a abrir la app. Las luces siguen controladas desde el wing.") }
         // Si falló una versión bajada, vuelve a la que vino con la app
         if elegir() == bajado, let v = version(bajado) {
             try? v.texto.write(to: carpeta.appendingPathComponent("fallida.txt"), atomically: true, encoding: .utf8)
@@ -142,7 +142,7 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
 
     func webView(_ w: WKWebView, runJavaScriptConfirmPanelWithMessage m: String, initiatedByFrame f: WKFrameInfo, completionHandler h: @escaping (Bool) -> Void) {
         let a = NSAlert()
-        a.messageText = "Luces ADC"
+        a.messageText = "ADC-DMX"
         a.informativeText = m
         a.addButton(withTitle: "Sí")
         a.addButton(withTitle: "Cancelar")
@@ -163,11 +163,11 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
             i.submenu = m
             barra.addItem(i)
         }
-        sub("Luces ADC", [
-            NSMenuItem(title: "Acerca de Luces ADC", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: ""),
+        sub("ADC-DMX", [
+            NSMenuItem(title: "Acerca de ADC-DMX", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: ""),
             .separator(),
-            NSMenuItem(title: "Ocultar Luces ADC", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"),
-            NSMenuItem(title: "Salir de Luces ADC", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")])
+            NSMenuItem(title: "Ocultar ADC-DMX", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"),
+            NSMenuItem(title: "Salir de ADC-DMX", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")])
         sub("Edición", [
             NSMenuItem(title: "Cortar", action: #selector(NSText.cut(_:)), keyEquivalent: "x"),
             NSMenuItem(title: "Copiar", action: #selector(NSText.copy(_:)), keyEquivalent: "c"),

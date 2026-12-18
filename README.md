@@ -1,4 +1,4 @@
-# Luces ADC
+# ADC-DMX
 
 App de Mac para controlar un **grandMA2 onPC** por la red: zonas, ejecutores, presets, macros, Grand Master y apagón.
 
@@ -7,7 +7,7 @@ App de Mac para controlar un **grandMA2 onPC** por la red: zonas, ejecutores, pr
 Pega esto en la Terminal:
 
 ```
-curl -fsSL https://raw.githubusercontent.com/Brainwasher77/luces-adc/main/instalar.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Brainwasher77/adc-dmx/main/instalar.sh | bash
 ```
 
 Necesita macOS 11 o posterior y Python 3 (`xcode-select --install`).
@@ -29,7 +29,7 @@ Se actualiza `luces.py` (interfaz y conexión). Los cambios en la ventana nativa
 ## Publicar una versión
 
 1. Cambia `VERSION` en `luces.py` y súbelo a `main`.
-2. En GitHub, **Releases → Draft a new release**, crea la etiqueta `v3.0.1` (igual a `VERSION`) y publica.
+2. En GitHub, **Releases → Draft a new release**, crea la etiqueta `v3.0.2` (igual a `VERSION`) y publica.
 
 GitHub prueba, compila y adjunta los archivos en unos minutos.
 

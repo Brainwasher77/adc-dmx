@@ -86,6 +86,15 @@ class Pruebas(unittest.TestCase):
         self.assertNotIn("secreta9", open(os.path.join(self.tmp, "c.json")).read())
         self.assertNotIn("secreta9", json.dumps(self.api("estado?desde=0")))
 
+    def test_conserva_configuracion_anterior(self):
+        d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d, True)
+        viejo = os.path.join(d, "v.json")
+        with open(viejo, "w") as f:
+            json.dump({"usuario": "frank", "favoritos": [{"nombre": "HUMO"}]}, f)
+        self.abrir(LUCES_CONFIG_ANTERIOR=viejo)
+        c = self.api("leer", {})["config"]
+        self.assertEqual((c["usuario"], c["favoritos"]), ("frank", [{"nombre": "HUMO"}]))
+
     def test_boton_normal(self):
         self.abrir(); self.conectar()
         self.api("boton", {"ejec": "1.120", "abajo": True})
