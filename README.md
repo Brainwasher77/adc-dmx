@@ -41,7 +41,7 @@ Los tipos que digan láser piden confirmar antes de prender y nunca entran al mo
 
 ### Planos
 
-**Ajustes → Planos → Abrir carpeta** abre `~/ADC-DMX/planos`. Pon una imagen PNG o JPG por zona o piso, con el mismo nombre. Un `zonas.json` opcional indica en qué parte del plano va cada zona: `{"Plano": {"Zona": [x, y, ancho, alto]}}`, en fracciones de 0 a 1.
+**Ajustes → Planos → Ver la carpeta en Finder** abre `~/ADC-DMX/planos`. Pon una imagen PNG o JPG por zona o piso, con el mismo nombre. Un `zonas.json` opcional indica en qué parte del plano va cada zona: `{"Plano": {"Zona": [x, y, ancho, alto]}}`, en fracciones de 0 a 1.
 
 ### iPad y celular
 
@@ -74,6 +74,6 @@ python3 -m unittest discover pruebas    # grandMA2 simulado
 
 ## Novedades de la 5.2
 
-- Crear → **Acomodar luces**: se arrastran sobre el plano, también sin conexión con la consola. Se guardan solas.
+- Crear → **Acomodar**: se arrastran sobre el plano, también sin conexión con la consola. Se guardan solas.
 - El plano muestra el brillo y el color de lo que la app tiene al aire.
 - iPad y celular: código QR para entrar sin escribir el PIN.

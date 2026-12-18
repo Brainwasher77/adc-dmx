@@ -29,7 +29,7 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "5.2.0"
+VERSION = "5.2.1"
 REPO = "Brainwasher77/adc-dmx"
 PUERTO_WEB = int(os.environ.get("LUCES_PUERTO", "8765"))
 PUERTO_MA = 30000
@@ -1514,9 +1514,13 @@ footer .fila{flex-wrap:nowrap}footer label{color:var(--s);white-space:nowrap}
 .zp{position:absolute;border:1.5px solid #ace77566;border-radius:10px;background:#ace7750d;cursor:pointer;z-index:1;transition:background .15s,border-color .15s}
 .zp:hover{background:#ace7751f;border-color:var(--v)}.zp.si{border-color:var(--m);background:#c17fed24}
 .zp b{position:absolute;left:0;bottom:calc(100% + 4px);font:600 11px/1 -apple-system,sans-serif;color:var(--v);white-space:nowrap;text-shadow:0 0 4px #000,0 0 4px #000}.zp.ab b{bottom:auto;top:calc(100% + 4px)}.zp.der b{left:auto;right:0}.zp.si b{color:#e3c4fb}
-.pisos{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:12px}.pisos button{min-height:34px;padding:5px 10px;border-radius:17px;font-size:13px;display:flex;gap:7px;align-items:center}.pisos button[aria-pressed=true],.pisos button[aria-pressed=true]:hover:not(:disabled){background:var(--m);color:#1d1126;font-weight:600}
-.pisos i{width:7px;height:7px;border-radius:50%;background:var(--v);display:none}.pisos .hay i{display:block}.pisos [aria-pressed=true] i{background:#1d1126}
-.herr{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:12px}.herr label{color:var(--s);font-size:13px;display:flex;gap:6px;align-items:center}.herr input{min-height:0}.herr .nota{flex-basis:100%;margin:0;font-size:13px}
+.pisos{display:flex;gap:2px 18px;flex-wrap:wrap;margin:0 2px 14px;border-bottom:1px solid var(--l)}.pisos button,.pisos button:hover:not(:disabled){background:none;border:0;border-bottom:2px solid transparent;border-radius:0;padding:4px 1px 8px;margin-bottom:-1px;min-height:34px;color:var(--s);font-size:13.5px;display:flex;gap:6px;align-items:center}.pisos button:hover:not(:disabled){color:var(--t)}.pisos button[aria-pressed=true],.pisos button[aria-pressed=true]:hover:not(:disabled){color:var(--t);font-weight:600;border-color:var(--m)}
+.pisos i{width:7px;height:7px;border-radius:50%;background:var(--v);display:none}.pisos .hay i{display:block}
+.herr{display:flex;flex-wrap:wrap;align-items:stretch;gap:2px;background:#111;border:1px solid var(--m2);border-radius:14px;padding:5px;margin:0 auto 14px;width:max-content;max-width:100%}
+.herr button{background:none;min-height:50px;min-width:76px;padding:6px 9px 5px;border-radius:10px;font-size:11.5px;line-height:1.2;color:var(--t);display:grid;justify-items:center;gap:4px}.herr button:hover:not(:disabled){background:var(--p3)}.herr button:disabled{opacity:.32}
+.herr svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}.herr hr{border:0;width:1px;background:var(--l);margin:7px 5px}
+.herr button[aria-pressed=true],.herr button[aria-pressed=true]:hover:not(:disabled){background:var(--v2);color:var(--v)}
+#pista{color:var(--s);font-size:13px;margin:-6px 0 12px;display:none}.edita #pista{display:block}.edita #amplia,.edita #quitar,.edita #acomoda{display:none}#listo{display:none}.edita #listo{display:block}
 .lazo{position:absolute;border:1.5px dashed var(--m);background:#c17fed22;border-radius:4px;z-index:5;pointer-events:none}
 .guia{position:absolute;background:var(--m);z-index:4;pointer-events:none;box-shadow:0 0 6px var(--m);display:none}.guia.x{width:1px;top:0;bottom:0}.guia.y{height:1px;left:0;right:0}
 .todos{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px;align-items:start}.todos .sala{margin:0}.todos .sala .chi,.todos .zp b,.todos .foco span{display:none}.todos .cp .foco{width:13px;height:13px;border-width:1.5px}.todos .cp .foco.b{width:18px;height:9px}.todos .nz{text-align:left}
@@ -1550,7 +1554,7 @@ textarea{width:100%;min-height:170px;background:var(--f);color:var(--t);border:1
  <details><summary>Macros del show</summary><div id="macros" class="rej"></div></details>
 </section>
 <section id="crear"><div class="crear">
- <div class="caja"><div class="cab"><h3 id="seltxt">1. Elige luces</h3><div class="der"><button id="amplia" class="lim chi">Ampliar</button><button id="quitar" class="lim chi">Ninguna</button></div></div><div class="tabs" id="vistas" style="margin:0 0 14px"></div><div id="mapa" class="mapa"></div><div id="grupos"></div></div>
+ <div class="caja"><div class="cab"><h3 id="seltxt">1. Elige luces</h3><div class="der"><button id="acomoda" class="lim chi solo">Acomodar</button><button id="listo" class="pri chi">Listo</button><button id="amplia" class="lim chi">Ampliar</button><button id="quitar" class="lim chi">Ninguna</button></div></div><p id="pista"></p><div class="tabs" id="vistas" style="margin:0 0 14px"></div><div id="mapa" class="mapa"></div><div id="grupos"></div></div>
  <div class="caja"><h3 style="margin-bottom:12px">2. Dales luz, color o un efecto</h3>
   <div class="fila"><div id="dim" class="fad h"></div><button data-dim="0">0</button><button data-dim="50">50</button><button data-dim="100">Full</button></div>
   <div class="tabs" id="tabs" role="tablist"></div><div id="panel"></div></div>
@@ -1670,7 +1674,7 @@ const claseL=t=>/atomic|strike|strobe/i.test(t)?" q":/barra/i.test(t)?" b":/vide
 function marcaSel(){$$(".foco").forEach(b=>b.setAttribute("aria-pressed",sel.has(+b.dataset.n)));$$(".zp").forEach(z=>z.classList.toggle("si",z._ids.length>0&&z._ids.every(n=>sel.has(n))))}
 function ponSel(ids){sel.clear();ids.forEach(n=>sel.add(n));marcaSel();cambioSel()}
 const copiaPos=()=>JSON.stringify(C.posiciones||{});
-function apunta(antes){if(antes===copiaPos())return;pasos.push(antes);if(pasos.length>60)pasos.shift();const b=$("#desh");if(b)b.disabled=false;api("config",{posiciones:C.posiciones}).catch(e=>aviso("No se guardó la posición. "+e.message))}
+function apunta(antes){if(antes===copiaPos())return;pasos.push(antes);if(pasos.length>60)pasos.shift();pHerr();api("config",{posiciones:C.posiciones}).catch(e=>aviso("No se guardó la posición. "+e.message))}
 const lee=b=>[parseFloat(b.style.left),parseFloat(b.style.top)];
 function pon(b,x,y){x=R1(tope(x));y=R1(tope(y));b.style.left=x+"%";b.style.top=y+"%";const h=halos.get(+b.dataset.n);if(h){h.style.left=x+"%";h.style.top=y+"%"}(C.posiciones=C.posiciones||{})[b._k]=[x,y]}
 function prueba(n){if(!probar||E.estado!=="conectado"||n>=0||NOLUZ.test(LAMP[-n].tipo)||suyo(n,"dim")!=null||S.efectos.some(e=>e.grupos.includes(n)))return;probada=n;orden("poner",{grupos:[n],attr:"dim",val:100})}
@@ -1696,25 +1700,30 @@ function enPlano(){const pl=$(".cp");return pl?[...pl.querySelectorAll(".foco")]
 function ordena(reparte){const b=enPlano(),r=$(".cp")&&$(".cp").getBoundingClientRect();if(b.length<(reparte?3:2))return aviso(reparte?"Elige tres luces o más para repartirlas.":"Elige dos luces o más para ponerlas en fila.",true);const antes=copiaPos(),P=b.map(x=>[x,...lee(x)]),an=k=>Math.max(...P.map(q=>q[k]))-Math.min(...P.map(q=>q[k])),hor=an(1)*r.width>=an(2)*r.height;
  if(reparte){const k=hor?1:2;P.sort((x,y)=>x[k]-y[k]);const a=P[0][k],d=(P[P.length-1][k]-a)/(P.length-1);P.forEach((q,i)=>pon(q[0],hor?a+d*i:q[1],hor?q[2]:a+d*i))}
  else{const k=hor?2:1,m=P.reduce((t,q)=>t+q[k],0)/P.length;P.forEach(q=>pon(q[0],hor?q[1]:m,hor?m:q[2]))}apunta(antes)}
-function herramientas(){if(!moviendo)return el("div",{class:"herr solo"},el("button",{class:"chi",onclick:()=>{moviendo=true;yaGrande=$(".crear").classList.contains("grande");if(piso==="*"||!planos().includes(piso))piso=planos()[0]||"";$(".crear").classList.add("grande");$("#amplia").textContent="Reducir";pMapa()}},"Acomodar luces"));
- const k=el("input",{type:"checkbox",onchange:()=>{probar=k.checked}});k.checked=probar;
- return el("div",{class:"herr solo"},el("button",{class:"chi pri",onclick:()=>{moviendo=false;finPrueba();if(!yaGrande){$(".crear").classList.remove("grande");$("#amplia").textContent="Ampliar"}pMapa()}},"Listo"),el("button",{class:"chi",id:"desh",onclick:()=>{if(!pasos.length)return;C.posiciones=JSON.parse(pasos.pop());api("config",{posiciones:C.posiciones}).catch(e=>aviso(e.message));pMapa()}},"Deshacer"),el("button",{class:"chi",onclick:()=>ordena(false)},"Poner en fila"),el("button",{class:"chi",onclick:()=>ordena(true)},"Repartir igual"),
-  el("button",{class:"chi lim",onclick:()=>{const a=copiaPos();$$(".cp .foco").forEach(b=>{if(C.posiciones)delete C.posiciones[b._k]});apunta(a);pMapa()}},"Empezar de cero"),el("label",{title:"Al oprimir una luz en el plano, se prende la de verdad hasta que la sueltes"},k,"Prender la luz que toco"),
-  el("p",{class:"nota"},E.demo?"Estás en demo: lo que muevas aquí no se guarda al salir.":"Arrastra cada luz a su sitio; se guarda sola. Para mover varias, enciérralas con el mouse."))}
+const ICO={desh:"M8 5L4 9l4 4M4 9h10a5 5 0 0 1 0 10h-4",fila:"M3 12h18M6 9v6M12 9v6M18 9v6",rep:"M4 5v14M20 5v14M9 12h6M9 12l1.500-1.500M9 12l1.500 1.500M15 12l-1.500-1.500M15 12l-1.500 1.500",foco:"M9 18h6M10 21h4M8 14a6 6 0 1 1 8 0c-.7.7-1 1.300-1 2H9c0-.7-.3-1.300-1-2z",cero:"M4 12a8 8 0 1 0 2.500-5.800M4 4v4h4"};
+function acomoda(si){moviendo=si;finPrueba();const c=$(".crear");if(si){yaGrande=c.classList.contains("grande");if(piso==="*"||!planos().includes(piso))piso=planos()[0]||""}c.classList.toggle("grande",si||yaGrande);$("#amplia").textContent=si||yaGrande?"Reducir":"Ampliar";pMapa();cambioSel(true)}
+$("#acomoda").onclick=()=>acomoda(true);$("#listo").onclick=()=>acomoda(false);
+function herramientas(){const b=(id,ico,n,t,f)=>{const x=el("button",{id,title:t,onclick:f});x.innerHTML=`<svg viewBox="0 0 24 24"><path d="${ICO[ico]}"/></svg>`;x.append(n);return x},pr=b("hprueba","foco","Prender al tocar","Mientras oprimes una luz en el plano, se prende la de verdad. No aplica a láser ni video",()=>{probar=!probar;pHerr()});
+ return el("div",{class:"herr",role:"toolbar","aria-label":"Herramientas para acomodar"},b("desh","desh","Deshacer","Deshacer el último movimiento",()=>{if(!pasos.length)return;C.posiciones=JSON.parse(pasos.pop());api("config",{posiciones:C.posiciones}).catch(e=>aviso(e.message));pMapa()}),el("hr"),
+  b("hfila","fila","Poner en fila","Alinea las luces elegidas",()=>ordena(false)),b("hrep","rep","Repartir igual","Deja el mismo espacio entre las luces elegidas",()=>ordena(true)),el("hr"),pr,el("hr"),
+  b("hcero","cero","Empezar de cero","Devuelve este plano a como salió. Se puede deshacer",()=>{const a=copiaPos();$$(".cp .foco").forEach(b=>{if(C.posiciones)delete C.posiciones[b._k]});apunta(a);pMapa()}))}
+function pHerr(){const E_=$(".crear");E_.classList.toggle("edita",moviendo);$("#acomoda").style.display=vista==="mapa"&&LUG.length?"":"none";if(!moviendo)return;const n=enPlano().length;$("#seltxt").textContent="Acomodar luces";
+ $("#pista").textContent=E.demo?"Estás en demo: lo que muevas aquí no se guarda al salir.":n>1?n+" luces elegidas. Arrastra una y se mueven todas.":"Arrastra cada luz a su sitio; se guarda sola. Para mover varias, enciérralas con el mouse.";
+ if(!$("#desh"))return;$("#desh").disabled=!pasos.length;$("#hfila").disabled=n<2;$("#hrep").disabled=n<3;$("#hprueba").setAttribute("aria-pressed",probar);$("#hprueba").disabled=E.estado!=="conectado"}
 const planos=()=>[...new Set(LUG.map(planoDe).filter(Boolean))];
 const cabZ=z=>el("div",{class:"fila"},el("button",{class:"nz",title:"Elegir toda la zona, sin láser ni video",onclick:()=>alterna(idsZ(z,t=>!NOLUZ.test(t)).length?idsZ(z,t=>!NOLUZ.test(t)):idsZ(z))},z.nombre),...z.tipos.map(t=>el("button",{class:"chi",onclick:()=>alterna(t.ids.map(n=>-n))},t.ids.length+" "+t.tipo)));
 function filasZ(z,por){const F=[];z.tipos.forEach(t=>{const m=por||(/video/i.test(t.tipo)?3:/barra/i.test(t.tipo)?5:7);for(let i=0;i<t.ids.length;i+=m)F.push([t,t.ids.slice(i,i+m)])});return F}
 function pMapa(){const M=$("#mapa"),PL=planos(),sueltas=LUG.filter(z=>!planoDe(z)),pos=C.posiciones||{};M.replaceChildren();luces.clear();halos.clear();if(!LUG.length)return;
  if(PL.length){if(piso!=="*"&&piso!=="-"&&!PL.includes(piso)||piso==="-"&&!sueltas.length)piso=PL[0];const idsDe=p=>LUG.filter(z=>p==="-"?!planoDe(z):planoDe(z)===p).flatMap(z=>idsZ(z));
-  M.append(el("div",{class:"pisos"},...[...PL.map(p=>[p,p]),...(sueltas.length?[["-",sueltas.length===1?sueltas[0].nombre:"Sin plano"]]:[]),["*","Todo"]].map(([k,n])=>{const b=el("button",{"aria-pressed":piso===k,onclick:()=>{piso=k;if(k==="*")moviendo=false;pMapa()}},el("i"),n);b._ids=k==="*"?[]:idsDe(k);return b})))}else piso="";
- M.classList.toggle("mueve",moviendo);M.classList.toggle("uno",piso!=="*");M.append(herramientas());const D=piso==="*"?el("div",{class:"todos"}):M;if(D!==M)M.append(D);
+  M.append(el("div",{class:"pisos"},...[...PL.map(p=>[p,p]),...(sueltas.length?[["-",sueltas.length===1?sueltas[0].nombre:"Sin plano"]]:[]),["*","Todo"]].map(([k,n])=>{const b=el("button",{"aria-pressed":piso===k,onclick:()=>{piso=k;if(k==="*"&&moviendo)return acomoda(false);pMapa()}},el("i"),n);b._ids=k==="*"?[]:idsDe(k);return b})))}else piso="";
+ M.classList.toggle("mueve",moviendo);M.classList.toggle("uno",piso!=="*");if(moviendo)M.append(herramientas());const D=piso==="*"?el("div",{class:"todos"}):M;if(D!==M)M.append(D);
  (piso==="*"?PL:PL.filter(p=>p===piso)).forEach(pn=>{const Z=LUG.filter(x=>planoDe(x)===pn),H=el("div",{class:"halos"}),pl=el("div",{class:"plano cp",style:`--r:${IMG[pn].r};aspect-ratio:1/${IMG[pn].r}`},el("img",{src:IMG[pn].src,alt:"Plano de "+pn,draggable:"false"}));
   Z.forEach(x=>{const A=PLANOS[pn][x.nombre];if(!A)return;const d=el("div",{class:"zp"+(A[1]<.05?" ab":"")+(A[0]>.6?" der":""),title:"Elegir toda la zona, sin láser",style:`left:${A[0]*100}%;top:${A[1]*100}%;width:${A[2]*100}%;height:${A[3]*100}%`},el("b",{},x.nombre));d._ids=idsZ(x,t=>!NOLUZ.test(t));pl.append(d)});
   pl.append(H,el("div",{class:"guia x"}),el("div",{class:"guia y"}));
   Z.forEach((x,k)=>{const A=PLANOS[pn][x.nombre]||[.08,(k+.1)/Z.length,.84,.8/Z.length],F=filasZ(x,Math.max(1,Math.round(A[2]*12)));F.forEach(([t,ids],f)=>ids.forEach((n,i)=>foco(t,n,pos["p"+n]||[(A[0]+A[2]*(i+.5)/ids.length)*100,(A[1]+A[3]*(f+.5)/F.length)*100],pl,"p"+n,H)))});lazo(pl);
   D.append(el("div",{class:"sala"},...(piso==="*"?[el("button",{class:"nz",onclick:()=>{piso=pn;pMapa()}},pn)]:[]),pl,...(piso==="*"?[]:Z.map(cabZ))))});
  if(!PL.length||piso==="-")sueltas.forEach(z=>{const F=filasZ(z),pl=el("div",{class:"plano",style:"height:"+(F.length*44+6)+"px"});F.forEach(([t,ids],f)=>ids.forEach((n,i)=>foco(t,n,pos[n]||[(i+.5)/ids.length*100,(f+.5)/F.length*100],pl,n)));M.append(el("div",{class:"sala"},cabZ(z),pl))});
- const d=$("#desh");if(d)d.disabled=!pasos.length;marcaSel();estados()}
+ marcaSel();pHerr();estados()}
 /* 1. luces */
 const luces=new Map();
 function pGrupos(){const c=$("#grupos");c.replaceChildren();luces.clear();pVistas();if(vista==="mapa"){pMapa();return cambioSel(true)}if(!C.grupos.length)c.append(el("p",{class:"nota"},"Aún no hay grupos. Conéctate y usa Ajustes → Traer del show."));
@@ -1722,7 +1731,7 @@ function pGrupos(){const c=$("#grupos");c.replaceChildren();luces.clear();pVista
  z.filter(x=>x[1].length).forEach(([n,gs])=>{const r=el("div",{class:"grs"});gs.forEach(g=>{const b=el("b");luces.set(g.n,b);const corto=g.nombre.replace(ZONAS.find(x=>x[0]===n)?.[1]||/$^/,"").trim();
   r.append(el("button",{class:"gr","aria-pressed":sel.has(g.n),"aria-label":g.nombre,title:g.nombre,onclick:e=>{sel.has(g.n)?sel.delete(g.n):sel.add(g.n);e.currentTarget.setAttribute("aria-pressed",sel.has(g.n));cambioSel()}},n==="Todo"||corto.length<2?g.nombre:corto,el("i",{},b)))});
   c.append(el("button",{class:"zn",style:"background:none;padding:0;min-height:0",title:"Elegir toda la zona",onclick:()=>{const t=gs.every(g=>sel.has(g.n));gs.forEach(g=>t?sel.delete(g.n):sel.add(g.n));pGrupos();cambioSel()}},n),r)});cambioSel(true)}
-function cambioSel(q){$("#seltxt").textContent=sel.size?(sel.size===1?nomG([...sel][0]):nombres([...sel])):"1. Elige luces";sincDim();if(!q)pPanel()}
+function cambioSel(q){$("#seltxt").textContent=sel.size?(sel.size===1?nomG([...sel][0]):nombres([...sel])):"1. Elige luces";sincDim();pHerr();if(!q)pPanel()}
 const G=()=>{const o=[...C.grupos.map(g=>g.n),...LUG.flatMap(z=>idsZ(z))].filter(n=>sel.has(n));if(!o.length)aviso("Primero elige las luces, a la izquierda.",true);return o.length?o:null};
 $("#quitar").onclick=()=>{sel.clear();pGrupos();pPanel()};
 const dim=fader($("#dim"),false,"Intensidad",x=>{const g=G();if(!g||x>0&&!okLaser(g))return dim.pinta(null);suave("dim","poner",{grupos:g,attr:"dim",val:x})});
@@ -1868,7 +1877,7 @@ function anima(){requestAnimationFrame(anima);if(++cuadro%2)return;const p=pos()
  if(cuadro%20===0)$$(".pisos button").forEach(b=>b.classList.toggle("hay",b._ids.some(n=>D[n]!=null?D[n]>0:K[n]!=null)));
  if(tab==="fx"&&!quieto.matches)prev.forEach(([t,is])=>{const v=valores({tipo:t,tiempos:t==="respirar"||t==="ola"?4:1,min:8,max:100,...DEMO},5,p,S.bpm);is.forEach((x,i)=>{if(ESC.includes(t))x.style.background=CDEMO[v[i]];else x.style.opacity=v[i]/100})})}
 anima();
-let son=false;function estados(){const c=E.estado==="conectado";document.body.classList.toggle("des",!c);$$("#vivo button,#crear button,#fcmd button,#tap,#negro,#soltar2,#seguro,#copia").forEach(b=>{if(!["edl"].includes(b.id)&&!b.closest("#tabs,#vistas,#mapa")&&!["amplia","quitar"].includes(b.id))b.disabled=!c&&!(b.closest("#looks")&&edl)});$("#bimp").disabled=!c||leyendo;if($("#lleer").textContent!=="Leyendo…")$("#lleer").disabled=!c}
+let son=false;function estados(){const c=E.estado==="conectado";document.body.classList.toggle("des",!c);$$("#vivo button,#crear button,#fcmd button,#tap,#negro,#soltar2,#seguro,#copia").forEach(b=>{if(!["edl"].includes(b.id)&&!b.closest("#tabs,#vistas,#mapa")&&!["amplia","quitar","acomoda","listo"].includes(b.id))b.disabled=!c&&!(b.closest("#looks")&&edl)});const hp=$("#hprueba");if(hp)hp.disabled=!c;$("#bimp").disabled=!c||leyendo;if($("#lleer").textContent!=="Leyendo…")$("#lleer").disabled=!c}
 async function sondeo(){if(son)return;son=true;try{const r=await fetch("/api/estado?desde="+ult,{headers:{"X-Luces":TOKEN}});if(r.status===403)return REM?pidePin():location.reload();E=await r.json();escena(E.escena);pRemoto(E.remoto);alerta();
  const L=$("#log"),abajo=L.scrollHeight-L.scrollTop-L.clientHeight<40;E.log.forEach(l=>{if(l.n<=ult)return;ult=l.n;L.append(el("div",{class:l.t},(l.t==="yo"?"> ":"")+l.x))});while(L.childElementCount>500)L.firstChild.remove();if(abajo)L.scrollTop=L.scrollHeight}
  catch(e){E={estado:"caido"}}finally{son=false}
