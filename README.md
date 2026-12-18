@@ -29,9 +29,9 @@ Se actualiza `luces.py` (interfaz y conexión). Los cambios en la ventana nativa
 ## Publicar una versión
 
 1. Cambia `VERSION` en `luces.py` y súbelo a `main`.
-2. Crea la etiqueta: `git tag v3.0.1 && git push origin v3.0.1`.
+2. En GitHub, **Releases → Draft a new release**, crea la etiqueta `v3.0.1` (igual a `VERSION`) y publica.
 
-GitHub prueba, compila y publica.
+GitHub prueba, compila y adjunta los archivos en unos minutos.
 
 ## Desarrollo
 

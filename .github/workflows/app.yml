@@ -48,4 +48,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           grep -q "\"version\":\"${GITHUB_REF_NAME#v}\"" dist/version.json
-          gh release create "$GITHUB_REF_NAME" dist/Luces-ADC.zip dist/luces.py dist/version.json --title "Luces ADC ${GITHUB_REF_NAME#v}" --generate-notes
+          T="$GITHUB_REF_NAME"
+          gh release view "$T" >/dev/null 2>&1 || gh release create "$T" --draft --title "Luces ADC ${T#v}" --generate-notes
+          gh release upload "$T" dist/Luces-ADC.zip dist/luces.py dist/version.json --clobber
+          gh release edit "$T" --draft=false --latest
