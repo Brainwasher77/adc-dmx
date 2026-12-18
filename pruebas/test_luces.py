@@ -120,6 +120,54 @@ class Pruebas(unittest.TestCase):
         self.api("boton", {"ejec": "1.120", "abajo": False})
         self.espera(lambda: self.ma.recibido[-1:] == ["Off Executor 1.120"], 12)
 
+    def test_valor_fijo_efecto_y_parar(self):
+        self.abrir(); self.conectar()
+        self.api("poner", {"grupos": [5, 6], "attr": "dim", "val": 40})
+        self.api("poner", {"grupos": [5], "attr": "p4", "val": 2})
+        self.assertEqual(self.ma.recibido[:2], ["Group 5 + 6 At 40", "Group 5 At Preset 4.2"])
+        self.api("bpm", {"bpm": 240})
+        e = self.api("efecto", {"tipo": "recorrido", "grupos": [5, 6], "tiempos": 1, "min": 0, "max": 80})["escena"]["efectos"][0]
+        self.espera(lambda: {"Group 5 At 80", "Group 6 At 80", "Group 5 At 0", "Group 6 At 0"} <= set(self.ma.recibido))
+        self.ma.recibido.clear()
+        self.api("parar", {"id": e["id"]})
+        time.sleep(0.6)
+        i = self.ma.recibido.index("ClearAll")
+        self.assertEqual(self.ma.recibido[i:], ["ClearAll", "Group 5 + 6 At 40", "Group 5 At Preset 4.2"])
+        self.ma.recibido.clear()
+        self.api("soltar", {})
+        time.sleep(0.3)
+        self.assertEqual(self.ma.recibido, ["ClearAll"])
+
+    def test_golpe_no_pasa_de_3_por_segundo_y_no_satura(self):
+        self.abrir(); self.conectar()
+        self.api("bpm", {"bpm": 240})
+        self.api("efecto", {"tipo": "golpe", "grupos": [1], "tiempos": 0.25, "min": 0, "max": 100})
+        time.sleep(3)
+        v = [int(x.split()[-1]) for x in self.ma.recibido]
+        subidas = sum(1 for a, b in zip(v, v[1:]) if b > a)
+        self.assertLessEqual(subidas, 10)
+        self.ma.recibido.clear()
+        self.api("efecto", {"tipo": "ola", "grupos": list(range(2, 14)), "tiempos": 2})
+        time.sleep(3)
+        self.assertLess(len(self.ma.recibido), 240)
+
+    def test_look_y_cierre_sin_dejar_a_oscuras(self):
+        self.abrir(); self.conectar()
+        self.api("look", {"id": "a", "base": [[5, "p4", 3]], "bpm": 240, "efectos": [
+            {"tipo": "recorrido", "grupos": [5, 6], "tiempos": 1, "min": 0, "max": 90}]})
+        self.assertEqual(self.api("estado?desde=0")["escena"]["look"], "a")
+        self.p.terminate()
+        self.espera(lambda: self.ma.recibido[-1:] == ["Group 5 + 6 At 90"], 3)
+
+    def test_efecto_sigue_tras_caida_de_red(self):
+        self.abrir(); self.conectar()
+        self.api("poner", {"grupos": [7], "attr": "p4", "val": 4})
+        self.api("efecto", {"tipo": "cruzado", "grupos": [5, 6], "tiempos": 1, "colores": [1, 2]})
+        time.sleep(0.5)
+        self.ma.conexiones[-1].shutdown(socket.SHUT_RDWR)
+        time.sleep(1); self.ma.recibido.clear()
+        self.espera(lambda: "Group 7 At Preset 4.4" in self.ma.recibido and "Group 5 At Preset 4.1" in self.ma.recibido, 12)
+
     def publicar(self, version, malo=False):
         d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d, True)
         cod = re.sub(r'VERSION = "[^"]+"', 'VERSION = "%s"' % version, CODIGO, count=1).encode()

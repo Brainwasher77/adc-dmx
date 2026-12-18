@@ -25,7 +25,7 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
                            styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         ventana.title = "ADC-DMX"
         ventana.appearance = NSAppearance(named: .darkAqua)
-        ventana.backgroundColor = NSColor(red: 0.075, green: 0.067, blue: 0.063, alpha: 1)
+        ventana.backgroundColor = NSColor(red: 0.098, green: 0.098, blue: 0.098, alpha: 1)
         ventana.minSize = NSSize(width: 760, height: 560)
         ventana.isReleasedWhenClosed = false
         ventana.contentView = web

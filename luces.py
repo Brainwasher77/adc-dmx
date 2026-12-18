@@ -12,6 +12,7 @@ La contraseña NO se guarda en disco.
 import collections
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -24,7 +25,7 @@ import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.0.1"
+VERSION = "4.0.0"
 REPO = "Brainwasher77/adc-dmx"
 PUERTO_WEB = int(os.environ.get("LUCES_PUERTO", "8765"))
 PUERTO_MA = 30000
@@ -37,7 +38,8 @@ TIPOS_PRESET = {"2": "Posición", "3": "Gobo", "4": "Color", "5": "Beam"}
 
 def config_vacia():
     return {"ip": "", "usuario": "", "pagina": 1, "grupos": [], "macros": [],
-            "presets": [], "ejecutores": [], "favoritos": []}
+            "presets": [], "ejecutores": [], "favoritos": [],
+            "looks": [], "efectos": []}
 
 
 def leer_config():
@@ -80,6 +82,8 @@ class MA:
         self.oprimidos = set()    # botones de mantener que están abajo
         self.por_apagar = set()   # Off que todavía no han salido
         self.ultimo_sondeo = time.time()
+        self.ecos = collections.deque(maxlen=400)   # comandos de efectos que no se muestran
+        self.escena = None
 
     def anotar(self, tipo, texto):
         with self.lock:
@@ -171,6 +175,8 @@ class MA:
                     t = re.sub(r'(login\s+"[^"]*").*', r"\1 ****", t, flags=re.I)
                 elif clave and len(clave) > 3 and clave in t:
                     t = t.replace(clave, "****")
+                if "Executing : " in t and t.split("Executing : ", 1)[1].strip() in self.ecos:
+                    continue
                 if t:
                     self.anotar("ma", t)
         with self.lock:
@@ -185,6 +191,10 @@ class MA:
                 if gen != self.gen:
                     return
             if self._abrir(gen):
+                try:
+                    self.escena.reponer()
+                except OSError:
+                    pass
                 return
             with self.lock:
                 if self.sock is not None:
@@ -195,6 +205,20 @@ class MA:
             if not self.sock:
                 raise OSError("No hay conexión con grandMA2")
             self.sock.sendall(cmd.encode("utf-8") + b"\r\n")
+
+    def comprobar(self):
+        if self.estado != "conectado":
+            raise OSError("No hay conexión con grandMA2")
+
+    def enviar_lote(self, cmds, callado=False):
+        self.comprobar()
+        if cmds:
+            if callado:
+                self.ecos.extend(cmds)
+            self._enviar_crudo("\r\n".join(cmds))
+            if not callado:
+                for c in cmds:
+                    self.anotar("yo", c)
 
     def enviar(self, cmd, callado=False):
         cmd = re.sub(r"[\r\n]+", " ", cmd).strip()
@@ -241,6 +265,7 @@ class MA:
                 self.apagar_pendientes()
 
     def desconectar(self):
+        self.escena.estabilizar()
         with self.lock:
             self.por_apagar |= self.oprimidos
             self.apagar_pendientes()
@@ -259,7 +284,7 @@ class MA:
 
     # ---- importar nombres ----
     def importar(self, pagina):
-        res = {"grupos": [], "macros": [], "presets": [], "ejecutores": []}
+        res = {"grupos": [], "macros": [], "presets": [], "ejecutores": [], "efectos": []}
         for n, nom in self._lua("G", "Group ", 1, 250):
             res["grupos"].append({"n": n, "nombre": nom or "Grupo %s" % n})
         for n, nom in self._lua("M", "Macro ", 1, 200):
@@ -269,6 +294,8 @@ class MA:
                 res["presets"].append({"tipo": tipo, "n": n, "nombre": nom or "%s.%s" % (tipo, n)})
         for n, nom in self._lua("E", "Executor %d." % pagina, 1, 190):
             res["ejecutores"].append({"p": pagina, "n": n, "nombre": nom or "Exec %d.%s" % (pagina, n)})
+        for n, nom in self._lua("F", "Effect ", 1, 200):
+            res["efectos"].append({"n": n, "nombre": nom or "Efecto %s" % n})
         if not res["grupos"]:
             res["grupos"] = self._lista("Group")
         if not res["macros"]:
@@ -334,6 +361,7 @@ DEMO = {
     "Preset 3.": ["Abierto", "Puntos", "Espiral"],
     "Preset 4.": ["Blanco", "Rojo", "Ámbar", "Verde", "Cian", "Azul", "Magenta"],
     "Preset 5.": ["Strobe lento", "Strobe rápido", "Prisma"],
+    "Effect ": ["CIRCULO BEAM", "OLA TILT", "ABANICO"],
     "Executor 1.": ["Infierno", "Purga", "Cielo", "Wash", "Beams", "Strobe", "Movimiento", "Cabina"],
 }
 
@@ -370,6 +398,252 @@ def servidor_demo():
 
     threading.Thread(target=aceptar, daemon=True).start()
     return srv.getsockname()[1]
+
+
+# ------------------------------------------------------------------ escena y efectos
+ATRIBUTOS = ("dim", "p2", "p3", "p4", "p5", "ef")
+EF_DIM = ("respirar", "ola", "recorrido", "vaiven", "golpe", "chispas")
+EF_COLOR = ("color", "cruzado", "relevo")
+
+
+def ciclo(ef, bpm):
+    """Tiempos por vuelta. Los que prenden y apagan todo junto nunca pasan de 3 por segundo."""
+    b = ef["tiempos"]
+    if ef["tipo"] in ("golpe", "respirar"):
+        while b * 60.0 / bpm < 0.34:
+            b *= 2
+    return b
+
+
+def valores(ef, pos, bpm):
+    """Valor de cada grupo en este instante. La interfaz usa las mismas fórmulas."""
+    n, t = len(ef["grupos"]), ef["tipo"]
+    f = pos / ciclo(ef, bpm)
+    paso = int(math.floor(f))
+    if t in EF_COLOR:
+        c = ef["colores"]
+        if t == "color":
+            return [c[paso % len(c)]] * n
+        if t == "cruzado":
+            return [c[(paso + i) % len(c)] for i in range(n)]
+        return [c[((paso + n - 1 - i) // n) % len(c)] for i in range(n)]
+    lo, hi = ef["min"], ef["max"]
+    if t in ("respirar", "ola"):
+        k = [0.5 - 0.5 * math.cos(2 * math.pi * (f - (float(i) / n if t == "ola" else 0))) for i in range(n)]
+    elif t == "golpe":
+        k = [max(0.0, 1 - (f - paso) * 1.6)] * n
+    else:
+        if t == "recorrido":
+            j = paso % n
+        elif t == "vaiven":
+            m = max(1, 2 * n - 2)
+            j = paso % m
+            j = j if j < n else m - j
+        else:
+            j = ((paso % 9973) * 7919 + 13) % 10007 % n
+        k = [1.0 if i == j else 0.0 for i in range(n)]
+    return [int(round(lo + (hi - lo) * x)) for x in k]
+
+
+class Escena:
+    """Lo que la app tiene puesto sobre el show: valores fijos y efectos en marcha."""
+
+    def __init__(self, consola):
+        self.ma = consola
+        self.lock = threading.RLock()
+        self.n = 0
+        self.bpm, self.pos0, self.t0 = 120.0, 0.0, time.monotonic()
+        self.olvidar()
+
+    def olvidar(self):
+        with self.lock:
+            self.base, self.efectos, self.ultimo, self.look = {}, [], {}, ""
+
+    def pos(self):
+        return self.pos0 + (time.monotonic() - self.t0) * self.bpm / 60.0
+
+    def tempo(self, bpm, ahora=False):
+        with self.lock:
+            p = self.pos()
+            self.pos0, self.t0 = (float(round(p)) if ahora else p), time.monotonic()
+            self.bpm = max(30.0, min(240.0, float(bpm)))
+
+    def resumen(self):
+        with self.lock:
+            return {"base": [[g, a, v] for (g, a), v in sorted(self.base.items())],
+                    "efectos": [dict(e) for e in self.efectos],
+                    "bpm": self.bpm, "pos": self.pos(), "look": self.look}
+
+    # ---- comandos
+    @staticmethod
+    def comandos(cambios):
+        juntos = {}
+        for (g, a), v in cambios.items():
+            juntos.setdefault((a, v), []).append(g)
+        sal = []
+        for (a, v), gs in sorted(juntos.items(), key=lambda x: (x[0][0] != "ef", x[0])):
+            destino = str(v) if a == "dim" else "Effect %d" % v if a == "ef" else "Preset %s.%d" % (a[1], v)
+            sal.append("Group %s At %s" % (" + ".join(str(g) for g in sorted(gs)), destino))
+        return sal
+
+    def _ocupados(self):
+        return {(g, self.atributo(e)) for e in self.efectos for g in e["grupos"]}
+
+    @staticmethod
+    def atributo(e):
+        return "p4" if e["tipo"] in EF_COLOR else "dim"
+
+    def _rehacer(self):
+        """Suelta todo en la consola y vuelve a poner solo lo que sigue vigente, de una vez."""
+        oc = self._ocupados()
+        fijos = {k: v for k, v in self.base.items() if k not in oc}
+        mov = self._instante()
+        self.ma.enviar_lote(["ClearAll"] + self.comandos({**fijos, **mov}))
+        self.ultimo = mov
+
+    def _instante(self):
+        p, sal = self.pos(), {}
+        for e in self.efectos:
+            a = self.atributo(e)
+            for g, v in zip(e["grupos"], valores(e, p, self.bpm)):
+                sal[(g, a)] = v
+        return sal
+
+    # ---- acciones
+    def _quitar(self, grupos, atributo):
+        for e in self.efectos:
+            if self.atributo(e) == atributo:
+                e["grupos"] = [g for g in e["grupos"] if g not in grupos]
+        self.efectos = [e for e in self.efectos if e["grupos"]]
+
+    def poner(self, grupos, atributo, valor):
+        with self.lock:
+            grupos, valor = limpiar_grupos(grupos), int(valor)
+            if atributo not in ATRIBUTOS or not grupos:
+                raise ValueError("elige al menos un grupo")
+            valor = max(0, min(100, valor)) if atributo == "dim" else max(1, min(9999, valor))
+            self.ma.enviar_lote(self.comandos({(g, atributo): valor for g in grupos}))
+            self._quitar(grupos, atributo)
+            for g in grupos:
+                self.base[(g, atributo)] = valor
+                self.ultimo.pop((g, atributo), None)
+            self.look = ""
+
+    def validar(self, d):
+        t = d.get("tipo")
+        if t not in EF_DIM + EF_COLOR:
+            raise ValueError("efecto desconocido")
+        e = {"tipo": t, "grupos": limpiar_grupos(d.get("grupos")),
+             "tiempos": max(0.25, min(32.0, float(d.get("tiempos") or 1))),
+             "min": max(0, min(100, int(d.get("min") or 0))),
+             "max": max(0, min(100, int(100 if d.get("max") is None else d["max"]))),
+             "colores": [max(1, min(9999, int(c))) for c in (d.get("colores") or [])][:12]}
+        if not e["grupos"]:
+            raise ValueError("elige al menos un grupo")
+        if t in EF_COLOR and len(e["colores"]) < 2:
+            raise ValueError("elige al menos dos colores")
+        return e
+
+    def iniciar(self, d):
+        with self.lock:
+            e = self.validar(d)
+            viejo = next((x for x in self.efectos if x["id"] == d.get("id")), None)
+            if viejo:
+                viejo.update({k: e[k] for k in ("tiempos", "min", "max", "colores")})
+            else:
+                self.ma.comprobar()
+                self._quitar(e["grupos"], self.atributo(e))
+                self.n += 1
+                e["id"] = self.n
+                self.efectos.append(e)
+            self.look = ""
+
+    def parar(self, ident=None):
+        with self.lock:
+            self.ma.comprobar()
+            self.efectos = [e for e in self.efectos if ident is not None and e["id"] != ident]
+            self.look = ""
+            self._rehacer()
+
+    def soltar(self, grupos=None):
+        with self.lock:
+            self.ma.comprobar()
+            if grupos is None:
+                self.base, self.efectos = {}, []
+            else:
+                grupos = limpiar_grupos(grupos)
+                self.base = {k: v for k, v in self.base.items() if k[0] not in grupos}
+                self._quitar(grupos, "dim")
+                self._quitar(grupos, "p4")
+            self.look = ""
+            self._rehacer()
+
+    def aplicar(self, look):
+        with self.lock:
+            self.ma.comprobar()
+            base = {}
+            for g, a, v in look.get("base") or []:
+                if a in ATRIBUTOS:
+                    base[(int(g), a)] = int(v)
+            efectos = [self.validar(e) for e in look.get("efectos") or []]
+            if not base and not efectos:
+                raise ValueError("ese look está vacío")
+            for e in efectos:
+                self.n += 1
+                e["id"] = self.n
+            self.base, self.efectos = base, efectos
+            if look.get("bpm") and efectos:
+                self.tempo(look["bpm"])
+            self.look = str(look.get("id") or "")
+            self._rehacer()
+
+    def estabilizar(self):
+        """Al cerrar: nada queda a medias ni a oscuras por un efecto congelado."""
+        with self.lock:
+            fin = {(g, "dim"): e["max"] for e in self.efectos if e["tipo"] in EF_DIM for g in e["grupos"]}
+            if fin and self.ma.estado == "conectado":
+                try:
+                    self.ma.enviar_lote(self.comandos(fin))
+                except OSError:
+                    pass
+            self.olvidar()
+
+    def reponer(self):
+        """Tras una caída de red, vuelve a mandar todo lo vigente."""
+        with self.lock:
+            self.ultimo = {}
+            oc = self._ocupados()
+            fijos = {k: v for k, v in self.base.items() if k not in oc}
+            if fijos:
+                self.ma.enviar_lote(self.comandos(fijos))
+
+    def girar(self):
+        while True:
+            espera = 1 / 12.0
+            with self.lock:
+                if self.efectos and self.ma.estado == "conectado":
+                    ahora = self._instante()
+                    cambios = {k: v for k, v in ahora.items() if self.ultimo.get(k) != v}
+                    if cambios:
+                        c = self.comandos(cambios)
+                        try:
+                            self.ma.enviar_lote(c, callado=True)
+                            self.ultimo.update(cambios)
+                        except OSError:
+                            pass
+                        espera = max(espera, len(c) / 50.0)   # no saturar la consola
+            time.sleep(espera)
+
+
+def limpiar_grupos(g):
+    if not isinstance(g, list):
+        raise ValueError("faltan los grupos")
+    sal = []
+    for x in g:
+        x = int(x)
+        if 1 <= x <= 9999 and x not in sal:
+            sal.append(x)
+    return sal[:60]
 
 
 # ------------------------------------------------------------------ actualizaciones
@@ -451,6 +725,7 @@ class Actualizador:
 
 # ------------------------------------------------------------------ web
 ma = MA()
+escena = ma.escena = Escena(ma)
 act = Actualizador()
 conf = leer_config()
 conf_demo = config_vacia()
@@ -494,7 +769,8 @@ class Web(BaseHTTPRequestHandler):
             ma.ultimo_sondeo = time.time()
             return self._resp(200, {"estado": ma.estado, "login": ma.login, "error": ma.error,
                                     "demo": ma.demo, "version": VERSION,
-                                    "lista": act.lista, "act": act.mensaje, "log": ma.desde(int(m.group(1)) if m else 0)})
+                                    "lista": act.lista, "act": act.mensaje,
+                                    "escena": escena.resumen(), "log": ma.desde(int(m.group(1)) if m else 0)})
         return self._resp(404, {"error": "No existe"})
 
     def do_POST(self):
@@ -525,8 +801,26 @@ class Web(BaseHTTPRequestHandler):
                 ma.desconectar()
                 return self._resp(200, {"ok": True, "config": conf})
             if self.path == "/api/cmd":
-                ma.enviar(str(d.get("cmd", "")))
+                cmd = str(d.get("cmd", ""))
+                if re.fullmatch(r"\s*clearall\s*", cmd, re.I):
+                    escena.soltar()
+                else:
+                    ma.enviar(cmd)
                 return self._resp(200, {"ok": True})
+            if self.path in ("/api/poner", "/api/soltar", "/api/efecto", "/api/parar", "/api/look", "/api/bpm"):
+                if self.path == "/api/poner":
+                    escena.poner(d.get("grupos"), d.get("attr"), d.get("val"))
+                elif self.path == "/api/soltar":
+                    escena.soltar(d.get("grupos"))
+                elif self.path == "/api/efecto":
+                    escena.iniciar(d)
+                elif self.path == "/api/parar":
+                    escena.parar(d.get("id"))
+                elif self.path == "/api/look":
+                    escena.aplicar(d)
+                else:
+                    escena.tempo(d.get("bpm"), bool(d.get("ahora")))
+                return self._resp(200, {"escena": escena.resumen()})
             if self.path == "/api/boton":
                 ej = str(d.get("ejec", ""))
                 if not re.fullmatch(r"\d{1,4}\.\d{1,4}", ej):
@@ -545,7 +839,7 @@ class Web(BaseHTTPRequestHandler):
             if self.path == "/api/config":
                 c = conf_actual()
                 with conf_lock:
-                    for k in ("grupos", "macros", "presets", "ejecutores", "favoritos"):
+                    for k in ("grupos", "macros", "presets", "ejecutores", "favoritos", "looks"):
                         if isinstance(d.get(k), list):
                             c[k] = d[k]
                     if not ma.demo:
@@ -560,7 +854,7 @@ class Web(BaseHTTPRequestHandler):
                 with conf_lock:
                     c["pagina"] = pagina
                     c["ejecutores"] = [e for e in c["ejecutores"] if e.get("p") != pagina] + r["ejecutores"]
-                    for k in ("grupos", "macros", "presets"):
+                    for k in ("grupos", "macros", "presets", "efectos"):
                         if r[k]:
                             c[k] = r[k]
                     if not ma.demo:
@@ -578,211 +872,309 @@ HTML = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ADC-DMX</title>
 <style>
-:root{--f:#131110;--p:#1d1a18;--p2:#2a2522;--l:#3d3631;--t:#f3ece4;--s:#b3a79b;--a:#f2a33a;--r:#ee5a43;--v:#6cc38a}
+:root{--f:#191919;--p:#212121;--p2:#2b2b2b;--p3:#363636;--l:#3a3a3a;--t:#f4f2f6;--s:#aaa5b0;--m:#c17fed;--m2:#3a2b45;--v:#ace775;--v2:#2f3a25;--r:#ff6f66;--mono:ui-monospace,"SF Mono",Menlo,monospace}
 *{box-sizing:border-box}
-body{margin:0;background:var(--f);color:var(--t);font:15px/1.4 -apple-system,BlinkMacSystemFont,"Helvetica Neue",sans-serif;height:100vh;display:flex;flex-direction:column;overflow:hidden}
+body{margin:0;background:var(--f);color:var(--t);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Helvetica Neue",sans-serif;height:100vh;display:grid;grid-template:minmax(0,1fr) auto/196px minmax(0,1fr);overflow:hidden}
 button,input,select{font:inherit;color:inherit}
-button{background:var(--p2);border:1px solid var(--l);border-radius:8px;padding:9px 14px;cursor:pointer;min-height:40px}
-button:hover:not(:disabled){border-color:var(--s)}
+button{background:var(--p2);border:1px solid transparent;border-radius:10px;padding:8px 14px;cursor:pointer;min-height:38px;transition:background .12s,border-color .12s}
+button:hover:not(:disabled){background:var(--p3)}
 button:disabled{opacity:.4;cursor:not-allowed}
-:focus-visible{outline:2px solid var(--a);outline-offset:2px}
-button.pri{background:var(--a);border-color:var(--a);color:#1b1206;font-weight:600}
-input,select{background:var(--f);border:1px solid var(--l);border-radius:8px;padding:9px 12px;min-height:40px;min-width:0}
-header{display:flex;align-items:center;gap:16px;padding:10px 18px;background:var(--p);border-bottom:1px solid var(--l);flex-wrap:wrap}
-header h1{font-size:17px;margin:0}
-nav{display:flex;gap:4px}
-nav button{background:none;border-color:transparent;color:var(--s)}
-nav button[aria-current=true]{background:var(--p2);color:var(--t);border-color:var(--l)}
-nav{margin-right:auto}
-#est{display:flex;align-items:center;gap:8px;color:var(--s)}
-#est i{width:10px;height:10px;border-radius:50%;background:var(--r)}
-#est.ok i{background:var(--v)}#est.med i{background:var(--a)}
-#aviso{padding:9px 18px;background:#4a1f17;display:none}
-#aviso.ver{display:block}#aviso.info{background:#4b3512}
-main{flex:1;overflow:auto;padding:18px}
+:focus-visible{outline:2px solid var(--m);outline-offset:2px}
+button.pri{background:var(--m);color:#1d1126;font-weight:600}button.pri:hover:not(:disabled){background:#d09af4}
+button.lim{background:none;border-color:var(--l)}
+button.chi{min-height:30px;padding:4px 10px;border-radius:8px;font-size:13px}
+input,select{background:var(--f);border:1px solid var(--l);border-radius:10px;padding:8px 12px;min-height:38px;min-width:0}
+input::placeholder{color:#8d8893}
+aside{background:var(--p);border-right:1px solid var(--l);padding:18px 12px 14px;display:flex;flex-direction:column;gap:4px}
+aside h1{font:700 17px/1 var(--mono);margin:0 10px 18px;letter-spacing:-.02em}aside h1 b{color:var(--m)}
+nav{display:grid;gap:4px}
+nav button{background:none;display:flex;align-items:center;gap:11px;text-align:left;color:var(--s);font-weight:500;min-height:42px;padding:8px 11px}
+nav button svg{width:19px;height:19px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+nav button[aria-current=true],nav button[aria-current=true]:hover:not(:disabled){background:var(--m2);color:var(--t)}nav button[aria-current=true] svg{color:var(--m)}
+#est{margin-top:auto;display:flex;gap:9px;padding:10px;color:var(--s);font-size:13px;line-height:1.35}
+#est i{width:9px;height:9px;border-radius:50%;background:var(--r);flex:none;margin-top:4px}
+#est.ok i{background:var(--v)}#est.med i{background:var(--m)}
+main{overflow:auto;padding:22px 24px 30px;position:relative}
 section{display:none}section.ver{display:block}
-h2{font-size:15px;margin:0 0 10px}
-h3{font-size:14px;margin:18px 0 8px;color:var(--zc,var(--s));font-weight:600}
-.nota{color:var(--s);max-width:66ch;margin:0 0 14px}
-.rej{display:grid;grid-template-columns:repeat(auto-fill,minmax(148px,1fr));gap:8px}
-.ficha{text-align:left;min-height:58px;overflow-wrap:anywhere;line-height:1.25}
-.ficha small{display:block;color:var(--s);font-size:12px}
-.ficha[aria-pressed=true]{background:var(--zc,var(--a));border-color:var(--zc,var(--a));color:#130f0c;font-weight:600}
-.ficha[aria-pressed=true] small{color:#130f0c}
-.execs{display:flex;gap:10px;overflow-x:auto;padding-bottom:12px}
-.ex{width:104px;flex:none;background:var(--p);border:1px solid var(--l);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:8px}
-.ex b{font-size:13px;height:36px;overflow:hidden;overflow-wrap:anywhere;line-height:18px}
-.ex button{padding:6px;min-height:38px}
-.fad{position:relative;background:var(--f);border:1px solid var(--l);border-radius:8px;overflow:hidden;touch-action:none;cursor:pointer;user-select:none;-webkit-user-select:none}
-.fad.v{height:200px}.fad.h{height:52px;flex:1;min-width:160px}
-.fad div{position:absolute;left:0;bottom:0;background:var(--a);opacity:.85}
+h2{font-size:20px;margin:0;letter-spacing:-.01em}h3{font-size:14px;margin:0;font-weight:600}
+.cab{display:flex;align-items:center;gap:12px;margin:0 0 12px;min-height:38px}.caja .cab h3{margin:0}.cab .der{margin-left:auto;display:flex;gap:8px}
+.zona{margin-bottom:30px}
+.nota{color:var(--s);max-width:64ch;margin:0 0 12px}
+.vacio{background:var(--p);border-radius:14px;padding:20px;color:var(--s);display:flex;gap:16px;align-items:center;flex-wrap:wrap;grid-column:1/-1}
+.rej{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+.fila{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+#aviso{position:fixed;left:50%;bottom:104px;transform:translateX(-50%);background:#4d2422;border:1px solid var(--r);border-radius:12px;padding:11px 18px;max-width:min(620px,80vw);z-index:9;display:none}
+#aviso.ver{display:block}#aviso.info{background:var(--m2);border-color:var(--m)}
+.pad{text-align:left;min-height:84px;padding:12px 14px;border-radius:14px;display:flex;flex-direction:column;justify-content:space-between;gap:10px;background:var(--p2);overflow-wrap:anywhere;font-weight:600;line-height:1.25}
+.pad small,.gr small{font:400 12px/1.3 var(--mono);color:var(--s)}
+.pad.on,.pad.on:hover:not(:disabled){background:var(--v);color:#15200b}.pad.on small{color:#2c3d1b}
+.tira{display:flex;height:12px;border-radius:6px;overflow:hidden;background:#111}.tira i{flex:1}
+.hold{touch-action:none;user-select:none;-webkit-user-select:none;border-color:var(--m)}
+.par div{display:flex;gap:6px}.par button{flex:1;padding:4px;background:var(--p3);min-height:34px}.par button:hover:not(:disabled){background:#454545}
+.execs{display:flex;gap:10px;overflow-x:auto;padding-bottom:10px}
+.ex{width:92px;flex:none;background:var(--p);border-radius:14px;padding:10px;display:flex;flex-direction:column;gap:7px}
+.ex b{font-size:12.5px;height:34px;overflow:hidden;overflow-wrap:anywhere;line-height:17px}.ex small{font:12px var(--mono);color:var(--s)}
+.ex button{padding:4px;min-height:34px}
+.fad{position:relative;background:#111;border-radius:10px;overflow:hidden;touch-action:none;cursor:pointer;user-select:none;-webkit-user-select:none}
+.fad.v{height:168px}.fad.h{height:44px;flex:1;min-width:120px}
+.fad div{position:absolute;left:0;bottom:0;background:var(--m)}
 .fad.v div{width:100%}.fad.h div{height:100%}
-.fad span{position:absolute;inset:0;display:grid;place-items:center;font-weight:700;font-variant-numeric:tabular-nums;text-shadow:0 1px 4px #000,0 0 2px #000;pointer-events:none}
+.fad span{position:absolute;inset:0;display:grid;place-items:center;font:600 14px var(--mono);pointer-events:none}.fad em{font-style:normal;background:#111c;color:#fff;border-radius:6px;padding:1px 8px}
 .des .fad{opacity:.4;pointer-events:none}
-.fila{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-#pie{display:flex;gap:14px;align-items:center;padding:10px 18px;background:var(--p);border-top:1px solid var(--l)}
-#pie label{font-weight:600;white-space:nowrap}
-#negro{background:#4a1f17;border-color:var(--r);position:relative;overflow:hidden;min-width:170px;min-height:52px;touch-action:none;user-select:none;-webkit-user-select:none}
+details summary{cursor:pointer;font-weight:600;padding:8px 0;margin-bottom:8px}
+/* crear */
+.crear{display:grid;grid-template-columns:minmax(210px,1fr) minmax(330px,1.7fr) minmax(220px,.9fr);gap:16px;align-items:start}
+.caja{background:var(--p);border-radius:16px;padding:16px}
+.caja>.cab{margin-bottom:14px}
+.zn{color:var(--s);font-size:13px;margin:14px 0 6px}
+.grs{display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:7px}
+.gr{position:relative;text-align:left;padding:9px 10px 14px;min-height:54px;font-size:13px;font-weight:600;line-height:1.2;overflow:hidden;overflow-wrap:anywhere;border-width:2px}
+.gr[aria-pressed=true]{border-color:var(--m);background:var(--m2)}
+.gr i{position:absolute;left:0;right:0;bottom:0;height:5px;background:#111}.gr i b{display:block;height:100%;background:var(--t);opacity:0}
+.tabs{display:flex;gap:2px;background:var(--f);border-radius:11px;padding:3px;margin:16px 0}
+.tabs button{flex:1;background:none;color:var(--s);padding:5px 4px;min-height:34px;border-radius:8px}
+.tabs button[aria-selected=true]{background:var(--p3);color:var(--t);font-weight:600}
+.pre{display:grid;grid-template-columns:repeat(auto-fill,minmax(88px,1fr));gap:7px}
+.pre button{padding:8px;font-size:12.5px;line-height:1.2;min-height:48px;text-align:left;overflow-wrap:anywhere;border-width:2px}
+.pre button[aria-pressed=true]{border-color:var(--m);background:var(--m2)}
+.sw{display:block;height:16px;border-radius:5px;margin-bottom:6px}
+.efs{display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:9px}
+.efc{text-align:left;padding:11px 12px;border-radius:13px;border-width:2px;font-weight:600}
+.efc small{display:block;font-weight:400;color:var(--s);font-size:12px;line-height:1.3;margin-top:2px}
+.efc .pv{display:flex;gap:5px;margin-bottom:10px;height:20px;align-items:center}.pv i{flex:1;height:18px;border-radius:4px;background:var(--t)}
+.efc[aria-pressed=true],.efc[aria-pressed=true]:hover:not(:disabled){border-color:var(--v);background:var(--v2)}
+.aj{display:grid;grid-template-columns:86px 1fr;gap:10px 12px;align-items:center;margin:18px 0 0;padding-top:16px;border-top:1px solid var(--l)}
+.aj>span{color:var(--s)}
+.seg{display:flex;gap:4px}.seg button{flex:1;padding:4px;min-height:32px;font-family:var(--mono)}.seg button[aria-pressed=true],.seg button[aria-pressed=true]:hover:not(:disabled){background:var(--m);color:#1d1126;font-weight:700}
+.cols{display:flex;gap:6px;flex-wrap:wrap}.cols button{width:32px;height:32px;min-height:0;padding:0;border-radius:9px;border:2px solid var(--f);position:relative;font:700 12px var(--mono)}
+.cols button[aria-pressed=true]{outline:2px solid var(--m);outline-offset:1px}
+.cols button span{background:#000b;color:#fff;border-radius:4px;padding:0 4px}
+.it{display:grid;grid-template-columns:1fr auto;gap:2px 8px;align-items:center;padding:10px 0;border-bottom:1px solid var(--l)}
+.it small{color:var(--s);grid-column:1;overflow-wrap:anywhere}.it button{grid-row:1/3;grid-column:2}.it b.ef{color:var(--v)}
+#log{background:#111;border-radius:14px;height:calc(100vh - 300px);min-height:220px;overflow:auto;padding:14px;font:13px/1.55 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+#log .yo{color:var(--m)}#log .ma{color:#cfe8b8}
+.aju{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px;margin-bottom:16px;align-items:start}
+.caja h3{margin-bottom:12px}.caja label.c{display:grid;gap:5px;color:var(--s);margin-bottom:12px}
+.fav{display:grid;grid-template-columns:1fr auto 1fr auto auto;gap:8px;margin-bottom:8px;max-width:860px}
+code{font-family:var(--mono);color:var(--v)}
+/* barra */
+footer{grid-column:1/-1;background:var(--p);border-top:1px solid var(--l);display:flex;gap:18px;align-items:center;padding:11px 16px}
+footer .fila{flex-wrap:nowrap}footer label{color:var(--s);white-space:nowrap}
+#luzb{width:12px;height:12px;border-radius:50%;background:var(--v);opacity:.15;flex:none}
+#bpm{width:68px;font:600 16px var(--mono);text-align:center;padding:6px}
+#gmc{flex:1}
+#soltar2{white-space:nowrap}#soltar2.hay,#soltar2.hay:hover:not(:disabled){background:var(--v);color:#15200b;font-weight:600}
+#negro{background:#3d2322;border-color:var(--r);position:relative;overflow:hidden;min-width:172px;min-height:44px;touch-action:none;user-select:none;-webkit-user-select:none}
 #negro i{position:absolute;inset:0;background:var(--r);transform:scaleX(0);transform-origin:left}
-#negro.carga i{transform:scaleX(1);transition:transform .6s linear}
-#negro span{position:relative}
-#negro.act{background:var(--v);border-color:var(--v);color:#0c1a11;font-weight:700}
-.zonas{display:grid;grid-template-columns:minmax(0,1fr) 370px;gap:22px;align-items:start}
-.lado{position:sticky;top:0;background:var(--p);border:1px solid var(--l);border-radius:12px;padding:16px}
-.lado .rej{grid-template-columns:repeat(auto-fill,minmax(98px,1fr));max-height:38vh;overflow:auto}
-.lado .ficha{min-height:44px;font-size:14px}
-#log{background:#0c0a09;border:1px solid var(--l);border-radius:10px;height:52vh;overflow:auto;padding:12px;font:13px/1.5 ui-monospace,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
-#log .yo{color:var(--a)}
-form.caja{display:grid;gap:12px;max-width:420px}
-form.caja label{display:grid;gap:4px;color:var(--s)}
-.fav{display:grid;grid-template-columns:1fr auto 1fr auto auto;gap:8px;margin-bottom:8px;max-width:900px}
-.ficha.hold{border-color:var(--a);touch-action:none;user-select:none;-webkit-user-select:none}.ficha.hold.on{background:var(--a);color:#1b1206;font-weight:600}.ficha.hold.on small{color:#1b1206}
-.par{background:var(--p2);border:1px solid var(--l);border-radius:8px;padding:9px 12px;display:grid;gap:8px}.par .fila{flex-wrap:nowrap}.par button{flex:1;padding:6px;background:var(--p)}
-.sw{display:block;height:10px;border-radius:3px;margin-bottom:6px;border:1px solid #0006}
-#soltar2.hay{background:var(--a);border-color:var(--a);color:#1b1206;font-weight:600}
-#favs{grid-template-columns:repeat(auto-fill,minmax(168px,1fr))}#favs .ficha{min-height:84px}
-.bloque{padding-bottom:26px;margin-bottom:26px;border-bottom:1px solid var(--l)}
-@media(max-width:900px){.zonas{grid-template-columns:1fr}.lado{position:static}}
+#negro.carga i{transform:scaleX(1);transition:transform .6s linear}#negro span{position:relative}
+#negro:hover:not(:disabled){background:#4d2b29}#negro.act,#negro.act:hover:not(:disabled){background:var(--v);border-color:var(--v);color:#15200b;font-weight:700}
+@media(max-width:1120px){.crear{grid-template-columns:minmax(200px,1fr) minmax(320px,1.6fr)}.crear .air{grid-column:1/-1}}
+@media(max-width:900px){body{grid-template-columns:62px minmax(0,1fr)}aside h1,nav span,#est span{display:none}aside{padding:14px 8px}nav button{justify-content:center}.crear{grid-template-columns:1fr}footer{gap:10px}#gml,.bl{display:none}}
 </style></head><body class="des">
-<header><h1>ADC-DMX</h1>
-<nav><button data-s="operar">Operar</button><button data-s="zonas">Zonas</button><button data-s="consola">Comandos</button><button data-s="ajustes">Ajustes</button></nav>
-<button id="nueva" class="pri" style="display:none"></button><div id="est" role="status"><i></i><span>Sin conexión</span></div></header>
-<div id="aviso" role="alert"></div>
+<aside><h1>ADC<b>-DMX</b></h1><nav>
+<button data-s="vivo" aria-label="En vivo"><svg viewBox="0 0 24 24"><path d="M7 5l11 7-11 7z"/></svg><span>En vivo</span></button>
+<button data-s="crear" aria-label="Crear"><svg viewBox="0 0 24 24"><path d="M3 12c3-9 6-9 9 0s6 9 9 0"/></svg><span>Crear</span></button>
+<button data-s="consola" aria-label="Comandos"><svg viewBox="0 0 24 24"><path d="M5 7l5 5-5 5M13 17h6"/></svg><span>Comandos</span></button>
+<button data-s="ajustes" aria-label="Ajustes"><svg viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg><span>Ajustes</span></button>
+</nav><button id="nueva" class="pri" style="display:none;margin-top:14px"></button><div id="est" role="status"><i></i><span>Sin conexión</span></div></aside>
 <main>
-<section id="operar">
- <div class="bloque"><h2>Mis botones</h2><div id="favs" class="rej"></div></div>
- <div class="bloque"><h2>Ejecutores <span id="pagtxt"></span></h2>
- <p class="nota">La app no lee la posición real de los faders. Un «—» indica que aún no lo has movido desde aquí: al tocarlo, salta al punto donde hagas clic.</p>
- <div id="execs" class="execs"></div></div>
- <h2>Macros</h2><div id="macros" class="rej"></div>
+<section id="vivo">
+ <div class="zona"><div class="cab"><h2>Looks</h2><div class="der"><button id="edl" class="lim chi">Editar</button></div></div><div id="looks" class="rej"></div></div>
+ <div class="zona"><div class="cab"><h2>Botones</h2></div><div id="favs" class="rej"></div></div>
+ <div class="zona"><div class="cab"><h2>Ejecutores</h2></div><div id="execs" class="execs"></div><p class="nota" style="margin:8px 0 0">«—» es un fader que aún no has movido desde aquí: al tocarlo salta a donde hagas clic.</p></div>
+ <details><summary>Macros del show</summary><div id="macros" class="rej"></div></details>
 </section>
-<section id="zonas"><div class="zonas"><div><h2>Elige uno o varios grupos</h2><div id="grupos"></div></div>
- <div class="lado"><h2 id="seltxt">Nada seleccionado</h2>
- <div class="fila" style="margin-bottom:10px"><div id="dim" class="fad h"></div></div>
- <div class="fila" style="margin-bottom:14px"><button data-dim="0">0</button><button data-dim="50">50</button><button data-dim="100">Full</button><button id="quitar">Quitar selección</button></div>
- <div class="fila" id="tipos" style="margin-bottom:10px"></div><div id="presets" class="rej"></div><button id="vsn" style="margin-top:8px"></button>
- <p class="nota" style="margin:14px 0 10px">Lo que cambias aquí manda sobre los ejecutores hasta que lo sueltes.</p>
- <button id="soltar" class="pri" style="width:100%">Soltar todo (ClearAll)</button></div></div>
-</section>
-<section id="consola"><h2>Línea de comandos</h2>
- <form id="fcmd" class="fila" style="margin-bottom:12px"><input id="cmd" aria-label="Comando" placeholder="Group 1 At 50" style="flex:1" autocomplete="off" spellcheck="false"><button class="pri">Enviar</button></form>
- <div id="log" tabindex="0" aria-label="Respuestas de grandMA2"></div>
-</section>
-<section id="ajustes">
- <div class="bloque"><h2>Conexión</h2><form id="fcon" class="caja">
- <label>IP del PC con grandMA2<input id="ip" placeholder="192.168.1.50" autocomplete="off"></label>
- <label>Usuario de grandMA2<input id="usuario" autocomplete="off" spellcheck="false"></label>
- <label>Contraseña (no se guarda)<input id="clave" type="password" autocomplete="off"></label>
- <div class="fila"><button class="pri" id="bcon">Conectar</button><button type="button" id="bdemo">Probar en demo</button><button type="button" id="bdes">Desconectar</button></div></form></div>
- <div class="bloque"><h2>Traer nombres del show</h2><p class="nota">Lee grupos, presets, macros y los ejecutores de una página. No cambia el show. Repítelo con otra página para sumar sus ejecutores.</p>
- <div class="fila"><label>Página de ejecutores <input id="pag" type="number" min="1" max="999" value="1" style="width:84px"></label><button id="bimp" class="pri">Traer del show</button><span id="impres" role="status"></span></div></div>
- <h2>Mis botones</h2><p class="nota">Cualquier comando de grandMA2, por ejemplo <code>Go Macro 1</code>. Para un ejecutor, elige el tipo y escribe su número, como <code>1.120</code>.</p>
- <div id="edfav"></div><div class="fila bloque"><button id="masfav">Agregar botón</button><button id="gfav" class="pri">Guardar botones</button></div>
- <h2>ADC-DMX <span id="ver"></span></h2><p class="nota">Las versiones nuevas se bajan solas y se aplican la próxima vez que abras la app.</p>
- <div class="fila"><button id="buscar">Buscar actualización</button><span id="actmsg" role="status"></span></div>
+<section id="crear"><div class="crear">
+ <div class="caja"><div class="cab"><h3 id="seltxt">1. Elige luces</h3><div class="der"><button id="quitar" class="lim chi">Ninguna</button></div></div><div id="grupos"></div></div>
+ <div class="caja"><h3 style="margin-bottom:12px">2. Dales luz, color o un efecto</h3>
+  <div class="fila"><div id="dim" class="fad h"></div><button data-dim="0">0</button><button data-dim="50">50</button><button data-dim="100">Full</button></div>
+  <div class="tabs" id="tabs" role="tablist"></div><div id="panel"></div></div>
+ <div class="caja air"><div class="cab"><h3>3. Al aire</h3></div><div id="aire"></div>
+  <form id="fl" style="margin-top:16px"><label class="c">Guardar esto como look<input id="nl" placeholder="Ej.: Infierno rojo" maxlength="40" autocomplete="off"></label><button class="pri" style="width:100%">Guardar look</button></form></div>
+</div></section>
+<section id="consola"><div class="cab"><h2>Comandos</h2></div>
+ <form id="fcmd" class="fila" style="margin-bottom:12px"><input id="cmd" aria-label="Comando" placeholder="Group 1 At 50" style="flex:1;font-family:var(--mono)" autocomplete="off" spellcheck="false"><button class="pri">Enviar</button></form>
+ <div id="log" tabindex="0" aria-label="Respuestas de grandMA2"></div></section>
+<section id="ajustes"><div class="cab"><h2>Ajustes</h2></div><div class="aju">
+ <form id="fcon" class="caja"><h3>Conexión</h3>
+ <label class="c">IP del PC con grandMA2<input id="ip" placeholder="192.168.1.50" autocomplete="off"></label>
+ <label class="c">Usuario de grandMA2<input id="usuario" autocomplete="off" spellcheck="false"></label>
+ <label class="c">Contraseña (no se guarda)<input id="clave" type="password" autocomplete="off"></label>
+ <div class="fila"><button class="pri" id="bcon">Conectar</button><button type="button" id="bdemo">Probar en demo</button><button type="button" class="lim" id="bdes">Desconectar</button></div></form>
+ <div><div class="caja" style="margin-bottom:16px"><h3>Nombres del show</h3><p class="nota">Lee grupos, presets, efectos, macros y los ejecutores de una página. No cambia el show.</p>
+ <div class="fila"><label>Página <input id="pag" type="number" min="1" max="999" value="1" style="width:76px"></label><button id="bimp" class="pri">Traer del show</button></div><p id="impres" role="status" class="nota" style="margin:10px 0 0"></p></div>
+ <div class="caja"><h3>ADC-DMX <span id="ver" style="font-family:var(--mono);color:var(--v)"></span></h3><p class="nota">Las versiones nuevas se bajan solas y se aplican al volver a abrir la app.</p>
+ <div class="fila"><button id="buscar">Buscar actualización</button><span id="actmsg" role="status" class="nota" style="margin:0"></span></div></div></div></div>
+ <div class="caja"><h3>Botones de En vivo</h3><p class="nota">Para un ejecutor escribe su número, como <code>1.120</code>. También sirve cualquier comando, como <code>Go Macro 1</code>.</p>
+ <div id="edfav"></div><div class="fila"><button id="masfav">Agregar botón</button><button id="gfav" class="pri">Guardar botones</button></div></div>
 </section></main>
-<div id="pie"><label id="gml">Grand Master</label><div id="gm" class="fad h"></div><button id="soltar2" title="ClearAll: quita lo que pusiste en Zonas">Soltar todo</button><button id="negro"><i></i><span>Mantén para apagón</span></button></div>
+<div id="aviso" role="alert"></div>
+<footer><div class="fila"><span id="luzb"></span><input id="bpm" type="number" min="30" max="240" value="120" aria-label="Tempo en BPM"><label class="bl" for="bpm">BPM</label><button id="tap" title="Tecla T">Marcar tempo</button></div>
+<div id="gmc" class="fila"><label id="gml">Grand Master</label><div id="gm" class="fad h"></div></div>
+<button id="soltar2" title="Quita todo lo que puso la app y vuelve al show">Soltar todo</button><button id="negro"><i></i><span>Mantén para apagón</span></button></footer>
 <script>
 const TOKEN="__TOKEN__",$=q=>document.querySelector(q),$$=q=>[...document.querySelectorAll(q)];
-const ZONAS=[["Todo",/\btodo|\ball\b/i,"#f3ece4"],["Infierno",/infierno/i,"#f0684a"],["Purgatorio",/purga/i,"#b58cf0"],["Cielo",/cielo/i,"#62b3f2"],["Paraíso",/para[ií]so/i,"#eac54f"],["Inframundo",/inframundo/i,"#d98a6a"],["Tierra",/tierra/i,"#8fbf6a"],["Cabina DJ",/cabina|\bdj\b/i,"#f08cbc"],["Escaleras",/escalera/i,"#5cc8b4"],["Humo y láser",/humo|l[aá]ser|haze|smoke/i,"#a9b4bd"]];
-const TIPOS={4:"Color",2:"Posición",3:"Gobo",5:"Beam"};
-let C={grupos:[],macros:[],presets:[],ejecutores:[],favoritos:[]},E={estado:"desconectado"},sel=new Set(),tipo="4",ult=0,vex={};
+const ZONAS=[["Todo",/\btodo|\ball\b/i],["Infierno",/infierno/i],["Purgatorio",/purga/i],["Cielo",/cielo/i],["Paraíso",/para[ií]so/i],["Inframundo",/inframundo/i],["Tierra",/tierra/i],["Cabina DJ",/cabina|\bdj\b/i],["Escaleras",/escalera/i],["Humo y láser",/humo|l[aá]ser|haze|smoke/i]];
+const COL=[[/fern green/i,"#4f9a3d"],[/white|blanco|open/i,"#ffffff"],[/\bred\b|rojo/i,"#f01818"],[/green|verde/i,"#1fc93a"],[/blue|azul/i,"#1f46ff"],[/cyan|cian/i,"#19dcf0"],[/magenta/i,"#f01fd0"],[/yellow|amarillo/i,"#ffe11f"],[/\blav/i,"#b79bff"],[/orange|naranja/i,"#ff8a14"],[/[aá]mbar|amber/i,"#ffb01f"],[/\buv\b/i,"#5a18d6"],[/pink|rosad/i,"#ff7ab8"],[/\bcto\b/i,"#ffc98a"],[/\bctb\b/i,"#bcdcff"],[/maroon/i,"#7d1024"]];
+const EFS=[["respirar","Respirar","Todas suben y bajan juntas"],["ola","Ola","La luz pasa de grupo en grupo, suave"],["recorrido","Recorrido","Prende un grupo a la vez"],["vaiven","Ida y vuelta","Recorre y se devuelve"],["golpe","Golpe","Destello al ritmo que se apaga"],["chispas","Chispas","Un grupo al azar en cada tiempo"],["color","Cambio de color","Todas cambian juntas"],["cruzado","Color cruzado","Cada grupo con un color distinto"],["relevo","Relevo","El color nuevo entra grupo por grupo"]];
+const NEF=Object.fromEntries(EFS.map(e=>[e[0],e[1]])),ESC=["color","cruzado","relevo"],TP={p2:"Posición",p3:"Gobo",p4:"Color",p5:"Beam",ef:"Efecto del show"};
+let C={grupos:[],macros:[],presets:[],ejecutores:[],favoritos:[],looks:[],efectos:[]},E={estado:"desconectado"},S={base:[],efectos:[],bpm:120,pos:0,look:""},sel=new Set(),tab="p4",ult=0,vex={},edl=false,verSN=false;
+const aj={tiempos:1,min:0,max:100,colores:[]};
 function el(t,p={},...h){const e=document.createElement(t);for(const k in p){if(k.startsWith("on"))e[k]=p[k];else if(k==="style")e.style.cssText=p[k];else if(p[k]!=null)e.setAttribute(k,p[k])}e.append(...h);return e}
-async function api(r,d){let x;try{x=await fetch("/api/"+r,{method:"POST",headers:{"X-Luces":TOKEN,"Content-Type":"application/json"},body:JSON.stringify(d||{})})}catch(e){throw Error("El programa no está corriendo. Ábrelo otra vez en la Terminal.")}const j=await x.json();if(!x.ok)throw Error(j.error||"Error");return j}
-let avT;function aviso(t,info){const a=$("#aviso");a.textContent=t||"";a.className=t?"ver"+(info?" info":""):"";clearTimeout(avT);if(t)avT=setTimeout(()=>a.className="",9000)}
-let cadena=Promise.resolve();
-const manda=c=>cadena=cadena.then(()=>api("cmd",{cmd:c}).then(()=>true,e=>(aviso(e.message),false)));
-// Botones de mantener: el programa se encarga de que el Off siempre salga
-let hold=null;const boton=(ejec,abajo)=>cadena=cadena.then(()=>api("boton",{ejec,abajo}).catch(e=>aviso(e.message)));
-function suelta(){if(!hold)return;const h=hold;hold=null;h.b.classList.remove("on");boton(h.id,false)}
-["pointerup","pointercancel","keyup"].forEach(e=>addEventListener(e,suelta,true));addEventListener("blur",suelta);
-document.addEventListener("visibilitychange",()=>document.hidden&&suelta());
-function aprieta(b,id){if(hold||E.estado!=="conectado")return;hold={b,id};b.classList.add("on");boton(id,true)}
-// Envía solo el último valor de cada fader, sin amontonar comandos
-const cola={};function suave(k,c){const q=cola[k]||(cola[k]={});q.p=c;if(q.b)return;q.b=true;(async()=>{while(q.p){const c=q.p;q.p=null;await manda(c);await new Promise(r=>setTimeout(r,50))}q.b=false})()}
+async function api(r,d){let x;try{x=await fetch("/api/"+r,{method:"POST",headers:{"X-Luces":TOKEN,"Content-Type":"application/json"},body:JSON.stringify(d||{})})}catch(e){throw Error("El programa se cerró. Vuelve a abrir la app.")}const j=await x.json();if(!x.ok)throw Error((j.error||"Error").replace(/^Dato no válido: /,"No se pudo: "));if(j.escena)escena(j.escena);return j}
+let avT;function aviso(t,info){const a=$("#aviso");a.textContent=t||"";a.className=t?"ver"+(info?" info":""):"";clearTimeout(avT);if(t)avT=setTimeout(()=>a.className="",6000)}
+let cadena=Promise.resolve();const orden=(r,d)=>cadena=cadena.then(()=>api(r,d).then(()=>true,e=>(aviso(e.message),false)));
+const manda=c=>orden("cmd",{cmd:c});
+/* botones de mantener: el programa se encarga de que el Off siempre salga */
+let hold=null;function suelta(){if(!hold)return;const h=hold;hold=null;h.b.classList.remove("on");orden("boton",{ejec:h.id,abajo:false})}
+["pointerup","pointercancel","keyup"].forEach(e=>addEventListener(e,suelta,true));addEventListener("blur",suelta);document.addEventListener("visibilitychange",()=>document.hidden&&suelta());
+function aprieta(b,id){if(hold||E.estado!=="conectado")return;hold={b,id};b.classList.add("on");orden("boton",{ejec:id,abajo:true})}
+const cola={};function suave(k,r,d){const q=cola[k]||(cola[k]={});q.p=[r,d];if(q.b)return;q.b=true;(async()=>{while(q.p){const[r,d]=q.p;q.p=null;await orden(r,d);await new Promise(r=>setTimeout(r,50))}q.b=false})()}
 function fader(d,vert,nombre,cb){const b=el("div"),s=el("span");d.replaceChildren(b,s);let v=null;
  d.tabIndex=0;d.setAttribute("role","slider");d.setAttribute("aria-label",nombre);d.setAttribute("aria-valuemin",0);d.setAttribute("aria-valuemax",100);
- const pinta=x=>{v=x;s.textContent=x==null?"—":x;b.style[vert?"height":"width"]=(x||0)+"%";x==null?d.removeAttribute("aria-valuenow"):d.setAttribute("aria-valuenow",x)};
+ const pinta=x=>{v=x;s.replaceChildren(el("em",{},x==null?"—":x));b.style[vert?"height":"width"]=(x||0)+"%";x==null?d.removeAttribute("aria-valuenow"):d.setAttribute("aria-valuenow",x)};
  const pon=x=>{x=Math.max(0,Math.min(100,Math.round(x)));if(x===v)return;pinta(x);cb(x)};
  const mov=e=>{const r=d.getBoundingClientRect();pon(vert?(r.bottom-e.clientY)/r.height*100:(e.clientX-r.left)/r.width*100)};
  d.onpointerdown=e=>{if(e.button)return;d.setPointerCapture(e.pointerId);mov(e)};
  d.onpointermove=e=>{if(d.hasPointerCapture(e.pointerId))mov(e)};
  d.onkeydown=e=>{if(E.estado!=="conectado"||v==null)return;const p={ArrowUp:1,ArrowRight:1,ArrowDown:-1,ArrowLeft:-1,PageUp:10,PageDown:-10}[e.key];if(p){e.preventDefault();pon(v+p)}};
  pinta(null);return{pinta,get v(){return v}}}
-const GMC=x=>'SpecialMaster "grandmaster"."grand" At '+x;
-let negro=false,antes=100;
-const gm=fader($("#gm"),false,"Grand Master",x=>{if(negro)finNegro();suave("gm",GMC(x))});
+/* grand master y apagón */
+const GMC=x=>({cmd:'SpecialMaster "grandmaster"."grand" At '+x});let negro=false,antes=100;
+const gm=fader($("#gm"),false,"Grand Master",x=>{if(negro)finNegro();suave("gm","cmd",GMC(x))});
 function finNegro(){negro=false;$("#negro").classList.remove("act");$("#negro span").textContent="Mantén para apagón"}
-function ponNegro(){antes=gm.v||100;negro=true;gm.pinta(0);suave("gm",GMC(0));$("#negro").classList.add("act");$("#negro span").textContent="Volver a "+antes+" %"}
+function ponNegro(){antes=gm.v||100;negro=true;gm.pinta(0);suave("gm","cmd",GMC(0));$("#negro").classList.add("act");$("#negro span").textContent="Volver a "+antes+" %"}
 let nt,recien=false;const ng=$("#negro");
 function ini(){if(E.estado!=="conectado"||negro||nt)return;ng.classList.add("carga");nt=setTimeout(()=>{nt=null;ng.classList.remove("carga");recien=true;ponNegro()},600)}
 function can(){clearTimeout(nt);nt=null;ng.classList.remove("carga")}
 ng.onpointerdown=()=>{recien=false;ini()};ng.onpointerup=ng.onpointerleave=ng.onpointercancel=can;
-ng.onkeydown=e=>{if(e.repeat)return e.preventDefault();if((e.key===" "||e.key==="Enter")&&!e.repeat){recien=false;ini()}};ng.onkeyup=can;
-ng.onclick=()=>{if(recien){recien=false;return}if(negro){gm.pinta(antes);suave("gm",GMC(antes));finNegro()}};
-const G=()=>"Group "+[...sel].sort((a,b)=>a-b).join(" + ");
-const dim=fader($("#dim"),false,"Intensidad",x=>{if(!sel.size){dim.pinta(null);return aviso("Primero elige un grupo.",true)}retiene(),suave("dim",G()+" At "+x)});
-$$("[data-dim]").forEach(b=>b.onclick=()=>{if(!sel.size)return aviso("Primero elige un grupo.",true);dim.pinta(+b.dataset.dim);retiene(),suave("dim",G()+" At "+b.dataset.dim)});
-$("#quitar").onclick=()=>{sel.clear();dim.pinta(null);pGrupos()};
-$("#soltar").onclick=$("#soltar2").onclick=async()=>{if(!await manda("ClearAll"))return;$("#soltar2").classList.remove("hay");sel.clear();dim.pinta(null);pGrupos()};
+ng.onkeydown=e=>{if(e.repeat)return e.preventDefault();if(e.key===" "||e.key==="Enter"){recien=false;ini()}};ng.onkeyup=can;
+ng.onclick=()=>{if(recien){recien=false;return}if(negro){gm.pinta(antes);suave("gm","cmd",GMC(antes));finNegro()}};
+/* color */
+const colorDe=nom=>{const c=COL.map(x=>[nom.search(x[0]),x[1]]).filter(x=>x[0]>=0).sort((a,b)=>a[0]-b[0]);if(/fern green/i.test(nom))c.length=1;return c.slice(0,2).map(x=>x[1])};
+const fondo=c=>c.length>1?`linear-gradient(90deg,${c[0]} 50%,${c[1]} 50%)`:c[0];
+const preset=(t,n)=>C.presets.find(p=>p.tipo===t&&p.n===n),cssP=n=>{const p=preset("4",n);return p&&colorDe(p.nombre)[0]||"#8a8590"},nomG=n=>(C.grupos.find(g=>g.n===n)||{nombre:"Grupo "+n}).nombre;
+const sinNombre=p=>/^(position|gobo|color|beam)\s+\d+\.\d+$/i.test(p.nombre);
+/* mismas fórmulas que el motor */
+function ciclo(e,b){let t=e.tiempos;if(e.tipo==="golpe"||e.tipo==="respirar")while(t*60/b<.34)t*=2;return t}
+function valores(e,n,pos,bpm){const f=pos/ciclo(e,bpm),p=Math.floor(f),t=e.tipo,mod=(a,b)=>((a%b)+b)%b,A=[...Array(n).keys()];
+ if(ESC.includes(t)){const c=e.colores,m=c.length;return A.map(i=>c[mod(t==="color"?p:t==="cruzado"?p+i:Math.floor((p+n-1-i)/n),m)])}
+ let k;if(t==="respirar"||t==="ola")k=A.map(i=>.5-.5*Math.cos(2*Math.PI*(f-(t==="ola"?i/n:0))));else if(t==="golpe")k=A.map(()=>Math.max(0,1-(f-p)*1.6));
+ else{let j;if(t==="recorrido")j=mod(p,n);else if(t==="vaiven"){const m=Math.max(1,2*n-2);j=mod(p,m);if(j>=n)j=m-j}else j=(mod(p,9973)*7919+13)%10007%n;k=A.map(i=>i===j?1:0)}
+ return k.map(x=>e.min+(e.max-e.min)*x)}
+/* escena que llega del motor */
+let firma="",tS=performance.now();const pos=()=>S.pos+(performance.now()-tS)/60000*S.bpm;
+function escena(x){S=x;tS=performance.now();const f=JSON.stringify([x.base,x.efectos,x.look]);if(document.activeElement!==$("#bpm"))$("#bpm").value=Math.round(x.bpm);if(f!==firma){firma=f;pAire();pPanel();pLooks();sincDim()}}
+const suyo=(g,a)=>{const b=S.base.find(x=>x[0]===g&&x[1]===a);return b&&b[2]};
+function sincDim(){if(cola.dim&&cola.dim.b)return;const v=[...sel].map(g=>suyo(g,"dim"));dim.pinta(v.length&&v.every(x=>x===v[0])&&v[0]!=null?v[0]:null)}
+/* 1. luces */
+const luces=new Map();
+function pGrupos(){const c=$("#grupos");c.replaceChildren();luces.clear();if(!C.grupos.length)c.append(el("p",{class:"nota"},"Aún no hay grupos. Conéctate y usa Ajustes → Traer del show."));
+ const z=ZONAS.map(x=>[x[0],[]]);z.push(["Otras",[]]);C.grupos.forEach(g=>{const i=ZONAS.findIndex(x=>x[1].test(g.nombre));z[i<0?z.length-1:i][1].push(g)});
+ z.filter(x=>x[1].length).forEach(([n,gs])=>{const r=el("div",{class:"grs"});gs.forEach(g=>{const b=el("b");luces.set(g.n,b);const corto=g.nombre.replace(ZONAS.find(x=>x[0]===n)?.[1]||/$^/,"").trim();
+  r.append(el("button",{class:"gr","aria-pressed":sel.has(g.n),"aria-label":g.nombre,title:g.nombre,onclick:e=>{sel.has(g.n)?sel.delete(g.n):sel.add(g.n);e.currentTarget.setAttribute("aria-pressed",sel.has(g.n));cambioSel()}},n==="Todo"||corto.length<2?g.nombre:corto,el("i",{},b)))});
+  c.append(el("button",{class:"zn",style:"background:none;padding:0;min-height:0",title:"Elegir toda la zona",onclick:()=>{const t=gs.every(g=>sel.has(g.n));gs.forEach(g=>t?sel.delete(g.n):sel.add(g.n));pGrupos();cambioSel()}},n),r)});cambioSel(true)}
+function cambioSel(q){$("#seltxt").textContent=sel.size?(sel.size===1?nomG([...sel][0]):sel.size+" grupos elegidos"):"1. Elige luces";sincDim();if(!q)pPanel()}
+const G=()=>{const o=C.grupos.map(g=>g.n).filter(n=>sel.has(n));if(!o.length)aviso("Primero elige las luces, a la izquierda.",true);return o.length?o:null};
+$("#quitar").onclick=()=>{sel.clear();pGrupos();pPanel()};
+const dim=fader($("#dim"),false,"Intensidad",x=>{const g=G();if(!g)return dim.pinta(null);suave("dim","poner",{grupos:g,attr:"dim",val:x})});
+$$("[data-dim]").forEach(b=>b.onclick=()=>{const g=G();if(g)orden("poner",{grupos:g,attr:"dim",val:+b.dataset.dim}).then(sincDim)});
+/* 2. panel */
+const TABS=[["p4","Color"],["fx","Efectos"],["p2","Posición"],["p3","Gobo"],["p5","Beam"]];
+const mismos=(a,b)=>a.length===b.length&&a.every(x=>b.includes(x)),corre1=t=>S.efectos.find(e=>e.tipo===t&&mismos(e.grupos,[...sel]));
+function pPanel(){$("#tabs").replaceChildren(...TABS.map(([k,n])=>el("button",{role:"tab","aria-selected":k===tab,onclick:()=>{tab=k;pPanel()}},n)));const P=$("#panel");
+ if(tab==="fx")return pEfectos(P);const t=tab[1],L=C.presets.filter(p=>p.tipo===t),sn=L.filter(sinNombre),ver=verSN?L:L.filter(p=>!sinNombre(p));
+ P.replaceChildren(el("div",{class:"pre"},...(L.length?ver.map(p=>{const c=t==="4"?colorDe(p.nombre):[],on=sel.size&&[...sel].every(g=>suyo(g,tab)===p.n);return el("button",{"aria-pressed":!!on,title:p.nombre,onclick:()=>{const g=G();if(g)orden("poner",{grupos:g,attr:tab,val:p.n})}},...(c.length?[el("span",{class:"sw",style:"background:"+fondo(c)})]:[]),p.nombre)}):[el("p",{class:"nota",style:"grid-column:1/-1"},"El show no tiene presets de este tipo.")])));
+ if(sn.length)P.append(el("button",{class:"lim chi",style:"margin-top:12px",onclick:()=>{verSN=!verSN;pPanel()}},verSN?"Ocultar los que no tienen nombre":"Mostrar "+sn.length+" sin nombre"))}
+const coloresP=()=>C.presets.filter(p=>p.tipo==="4"&&colorDe(p.nombre).length===1&&!/atomic|scroll|fade|change/i.test(p.nombre));
+function coloresIni(){const ids=new Set(coloresP().map(p=>p.n));aj.colores=aj.colores.filter(n=>ids.has(n));if(aj.colores.length<2)aj.colores=[/\bred\b|rojo/i,/\bblue\b|azul/i,/magenta/i].map(r=>coloresP().find(p=>r.test(p.nombre))).filter(Boolean).map(p=>p.n)}
+const DEMO={colores:[1,2,3]},CDEMO={1:"#c17fed",2:"#ace775",3:"#f4f2f6"};let prev=[];
+function vivos(){const g=[...sel],mios=S.efectos.filter(e=>mismos(e.grupos,g));mios.forEach(e=>suave("aj"+e.id,"efecto",{...e,tiempos:aj.tiempos,min:aj.min,max:aj.max,colores:ESC.includes(e.tipo)?aj.colores:[]}))}
+function pEfectos(P){prev=[];coloresIni();const act=S.efectos.find(e=>sel.size&&mismos(e.grupos,[...sel]));if(act&&act.id!==pEfectos.u){aj.tiempos=act.tiempos;aj.min=act.min;aj.max=act.max;if(act.colores.length)aj.colores=[...act.colores]}pEfectos.u=act&&act.id;
+ const tarjeta=([t,n,d])=>{const pv=el("div",{class:"pv"},...[0,1,2,3,4].map(()=>el("i")));prev.push([t,[...pv.children]]);const on=corre1(t);return el("button",{class:"efc","aria-pressed":!!on,onclick:()=>{const g=G();if(!g)return;if(on)return orden("parar",{id:on.id});const de=ESC.includes(t);if(de&&aj.colores.length<2)return aviso("Elige al menos dos colores abajo.",true);if(["ola","recorrido","vaiven","chispas","cruzado","relevo"].includes(t)&&g.length<2)return aviso("«"+n+"» se mueve entre grupos: elige dos o más.",true);orden("efecto",{tipo:t,grupos:g,tiempos:aj.tiempos,min:aj.min,max:aj.max,colores:de?aj.colores:[]})}},pv,n,el("small",{},on?"Corriendo. Toca para parar":d))};
+ const rng=(k,n)=>{const d=el("div",{class:"fad h",style:"height:32px"}),f=fader(d,false,n,x=>{aj[k]=x;vivos()});f.pinta(aj[k]);return d};
+ P.replaceChildren(el("div",{class:"efs"},...EFS.map(tarjeta)),
+  el("div",{class:"aj"},el("span",{},"Dura"),el("div",{class:"seg",role:"group","aria-label":"Tiempos por paso"},...[[.5,"½"],[1,"1"],[2,"2"],[4,"4"],[8,"8"]].map(([v,n])=>el("button",{"aria-pressed":aj.tiempos===v,"aria-label":n+" tiempos",onclick:()=>{aj.tiempos=v;vivos();pPanel()}},n))),
+   el("span",{},"Baja hasta"),rng("min","Intensidad mínima"),el("span",{},"Sube hasta"),rng("max","Intensidad máxima"),
+   el("span",{},"Colores"),el("div",{class:"cols"},...coloresP().map(p=>{const i=aj.colores.indexOf(p.n);return el("button",{title:p.nombre,"aria-label":p.nombre,"aria-pressed":i>=0,style:"background:"+colorDe(p.nombre)[0],onclick:()=>{if(i>=0){if(aj.colores.length<=2)return aviso("Deja al menos dos colores.",true);aj.colores.splice(i,1)}else if(aj.colores.length<12)aj.colores.push(p.n);vivos();pPanel()}},...(i>=0?[el("span",{},i+1)]:[]))}))));
+ if(C.efectos.length)P.append(el("h3",{style:"margin:22px 0 4px"},"Efectos guardados en el show"),el("p",{class:"nota"},"Los mueve la propia consola. Para quitarlos, suelta las luces en Al aire."),el("div",{class:"pre"},...C.efectos.map(f=>el("button",{"aria-pressed":!!(sel.size&&[...sel].every(g=>suyo(g,"ef")===f.n)),onclick:()=>{const g=G();if(g)orden("poner",{grupos:g,attr:"ef",val:f.n})}},f.nombre))))}
+/* 3. al aire */
+function pAire(){const A=$("#aire"),por={};S.base.forEach(([g,a,v])=>(por[g]=por[g]||[]).push([a,v]));const it=[];
+ S.efectos.forEach(e=>it.push(el("div",{class:"it"},el("b",{class:"ef"},NEF[e.tipo]),el("small",{},e.grupos.map(nomG).join(", ")),el("button",{class:"chi","aria-label":"Parar "+NEF[e.tipo],onclick:()=>orden("parar",{id:e.id})},"Parar"))));
+ Object.entries(por).forEach(([g,vs])=>it.push(el("div",{class:"it"},el("b",{},nomG(+g)),el("small",{},vs.map(([a,v])=>a==="dim"?v+" %":a==="ef"?(C.efectos.find(f=>f.n===v)||{nombre:"Efecto "+v}).nombre:(preset(a[1],v)||{nombre:TP[a]+" "+v}).nombre).join(", ")),el("button",{class:"chi lim","aria-label":"Soltar "+nomG(+g),onclick:()=>orden("soltar",{grupos:[+g]})},"Soltar"))));
+ A.replaceChildren(...(it.length?it:[el("p",{class:"nota",style:"margin:0"},"Nada por ahora. Manda el show de la consola.")]));$("#soltar2").classList.toggle("hay",!!it.length);$("#fl").style.display=it.length?"":"none"}
+$("#soltar2").onclick=()=>orden("soltar",{});
+/* looks */
+const guarda=async(d,m)=>{try{C=(await api("config",d)).config;pLooks();if(m)aviso(m,true);return true}catch(e){aviso(e.message)}};
+$("#fl").onsubmit=async e=>{e.preventDefault();const n=$("#nl").value.trim();if(!n)return aviso("Ponle un nombre al look.",true);const l={id:Date.now().toString(36),nombre:n,base:S.base,efectos:S.efectos.map(({id,...x})=>x),bpm:S.bpm};if(await guarda({looks:[...C.looks,l]},"Look «"+n+"» guardado en En vivo.")){$("#nl").value=""}};
+function tira(l){const c=[];l.efectos.forEach(e=>e.colores.forEach(n=>c.push(cssP(n))));l.base.forEach(([g,a,v])=>a==="p4"&&c.push(cssP(v)));const u=[...new Set(c)].slice(0,6);return el("div",{class:"tira"},...(u.length?u:["#f4f2f6"]).map(x=>el("i",{style:"background:"+x})))}
+function pLooks(){const L=$("#looks");$("#edl").style.display=C.looks.length?"":"none";$("#edl").textContent=edl?"Listo":"Editar";
+ if(!C.looks.length)return L.replaceChildren(el("div",{class:"vacio"},el("span",{style:"flex:1;min-width:220px"},"Un look guarda luces, colores y efectos para lanzarlos con un toque. Ármalos en Crear o empieza con unos de ejemplo."),el("button",{class:"pri",onclick:ejemplos},"Crear looks de ejemplo")));
+ L.replaceChildren(...C.looks.map(l=>{if(edl){const i=el("input",{value:l.nombre,"aria-label":"Nombre del look",maxlength:40,onchange:()=>guarda({looks:C.looks.map(x=>x.id===l.id?{...x,nombre:i.value.trim()||x.nombre}:x)})});return el("div",{class:"pad"},tira(l),i,el("button",{class:"chi",onclick:()=>confirm("¿Borrar el look «"+l.nombre+"»?")&&guarda({looks:C.looks.filter(x=>x.id!==l.id)})},"Borrar"))}
+  const on=S.look===l.id;return el("button",{class:"pad"+(on?" on":""),"aria-pressed":on,onclick:()=>orden(on?"soltar":"look",on?{}:l)},tira(l),l.nombre,el("small",{},on?"Al aire. Toca para soltar":l.efectos.length?l.efectos.map(e=>NEF[e.tipo]).join(" + "):"Fijo"))}))}
+$("#edl").onclick=()=>{edl=!edl;pLooks();estados()};
+async function ejemplos(){const pc=r=>{const p=coloresP().find(p=>r.test(p.nombre));return p&&p.n},ro=pc(/\bred\b|rojo/i),az=pc(/\bblue\b|azul/i),ma=pc(/magenta/i),na=pc(/orange|[aá]mbar|naranja/i),bl=pc(/^white|^blanco/i),vi=pc(/\blav/i)||ma;
+ const gs=r=>C.grupos.filter(g=>r.test(g.nombre)&&/wash|beam|par|barra/i.test(g.nombre)&&!/\ball\b|todo|atomic|laser|l[aá]ser|fx/i.test(g.nombre)).map(g=>g.n),i=gs(/infierno/i),p=gs(/purga/i),c=gs(/cielo/i),t=[...i,...p,...c],L=[],fijo=(g,col,d=100)=>g.flatMap(n=>[[n,"dim",d],[n,"p4",col]]);
+ const add=(nombre,base,efectos=[])=>L.push({id:Date.now().toString(36)+L.length,nombre,base,efectos,bpm:S.bpm}),ef=(tipo,grupos,x)=>({tipo,grupos,tiempos:2,min:0,max:100,colores:[],...x});
+ if(i.length&&ro)add("Infierno rojo",fijo(i,ro));if(p.length&&vi)add("Purga morada",fijo(p,vi));if(c.length&&az)add("Cielo azul",fijo(c,az));if(t.length&&na)add("Cena cálida",fijo(t,na,60));if(t.length>1&&bl)add("Ola blanca",fijo(t,bl),[ef("ola",t,{tiempos:8,min:25})]);if(t.length>1&&ro&&az&&ma)add("Fiesta",t.map(n=>[n,"dim",100]),[ef("cruzado",t,{colores:[ro,az,ma]})]);
+ if(!L.length)return aviso("No encontré grupos y colores con nombres conocidos. Ármalos en Crear.",true);guarda({looks:L},L.length+" looks creados. Pruébalos y edítalos a tu gusto.")}
+/* en vivo */
 const PELIGRO=/^\s*(del|sto|shut|reb|rest|loads|news|saves|upd|ass|rem|cop|mov|cle\w*\s+sh|psr|imp|sel.*dr|edi|cut|pas|lab|setip|update)/i;
 function corre(c){if(PELIGRO.test(c)&&!confirm("Este comando puede cambiar el show o el equipo:\n\n"+c+"\n\n¿Enviarlo?"))return false;manda(c);return true}
-const vacio=t=>el("p",{class:"nota",style:"grid-column:1/-1"},t);
-function ver(s){$$("section").forEach(x=>x.classList.toggle("ver",x.id===s));$$("nav button").forEach(b=>b.setAttribute("aria-current",b.dataset.s===s))}
-$$("nav button").forEach(b=>b.onclick=()=>ver(b.dataset.s));
-function pGrupos(){const c=$("#grupos");c.replaceChildren();if(!C.grupos.length)c.append(vacio("Aún no hay grupos. Conéctate y usa Ajustes → Traer del show."));
- const z=ZONAS.map(x=>[x[0],x[2],[]]);z.push(["Otros","#f2a33a",[]]);
- C.grupos.forEach(g=>{let i=ZONAS.findIndex(x=>x[1].test(g.nombre));z[i<0?z.length-1:i][2].push(g)});
- z.filter(x=>x[2].length).forEach(([n,col,gs])=>{const r=el("div",{class:"rej"});gs.forEach(g=>r.append(el("button",{class:"ficha","aria-pressed":sel.has(g.n),onclick:()=>{sel.has(g.n)?sel.delete(g.n):sel.add(g.n);dim.pinta(null);pGrupos()}},g.nombre,el("small",{},"Grupo "+g.n))));c.append(el("div",{style:"--zc:"+col},el("h3",{},n),r))});
- $("#seltxt").textContent=sel.size?(sel.size===1?"1 grupo seleccionado":sel.size+" grupos seleccionados"):"Nada seleccionado"}
-function pPresets(){$("#tipos").replaceChildren(...["4","2","3","5"].map(t=>el("button",{class:"ficha",style:"min-height:38px","aria-pressed":t===tipo,onclick:()=>{tipo=t;pPresets()}},TIPOS[t])));
- const t=C.presets.filter(p=>p.tipo===tipo),sn=t.filter(sinNombre),l=verSN?t:t.filter(p=>!sinNombre(p));
- $("#presets").replaceChildren(...(t.length?l.map(p=>el("button",{class:"ficha",onclick:()=>{if(!sel.size)return aviso("Primero elige un grupo.",true);retiene();manda(G()+" At Preset "+p.tipo+"."+p.n)}},...muestra(p),p.nombre)):[vacio("No hay presets de "+TIPOS[tipo]+".")]));
- const b=$("#vsn");b.style.display=sn.length?"":"none";b.textContent=verSN?"Ocultar sin nombre":"Mostrar "+sn.length+" sin nombre"}
-let verSN=false;$("#vsn").onclick=()=>{verSN=!verSN;pPresets()};
-const sinNombre=p=>/^(position|gobo|color|beam)\s+\d+\.\d+$/i.test(p.nombre);
-const COL=[[/fern green/i,"#4f9a3d"],[/white|blanco|open/i,"#ffffff"],[/\bred\b|rojo/i,"#f01818"],[/green|verde/i,"#1fc93a"],[/blue|azul/i,"#1f46ff"],[/cyan|cian/i,"#19dcf0"],[/magenta/i,"#f01fd0"],[/yellow|amarillo/i,"#ffe11f"],[/\blav/i,"#b79bff"],[/orange|naranja/i,"#ff8a14"],[/[aá]mbar|amber/i,"#ffb01f"],[/\buv\b/i,"#5a18d6"],[/pink|rosad/i,"#ff7ab8"],[/\bcto\b/i,"#ffc98a"],[/\bctb\b/i,"#bcdcff"],[/maroon/i,"#7d1024"]];
-function muestra(p){if(p.tipo!=="4")return[];const c=COL.map(x=>[p.nombre.search(x[0]),x[1]]).filter(x=>x[0]>=0).sort((a,b)=>a[0]-b[0]);if(/fern green/i.test(p.nombre))c.length=1;return c.length?[el("i",{class:"sw",style:"background:"+(c.length>1?`linear-gradient(90deg,${c[0][1]} 50%,${c[1][1]} 50%)`:c[0][1])})]:[]}
-const retiene=()=>$("#soltar2").classList.add("hay");
-function pExecs(){const l=C.ejecutores.slice().sort((a,b)=>a.p-b.p||a.n-b.n);
- $("#execs").replaceChildren(...(l.length?l.map(x=>{const id=x.p+"."+x.n,d=el("div",{class:"fad v"});const c=el("div",{class:"ex"},el("b",{title:x.nombre},x.nombre));
-  if(x.n<=90){c.append(d);const f=fader(d,true,x.nombre,v=>{vex[id]=v;suave("e"+id,"Executor "+id+" At "+v)});if(vex[id]!=null)f.pinta(vex[id])}
-  c.append(el("button",{onclick:()=>manda("Go Executor "+id)},"Go"),el("button",{onclick:()=>manda("Off Executor "+id)},"Off"),el("small",{style:"color:var(--s)"},id));return c}):[vacio("Aún no hay ejecutores. Conéctate y usa Ajustes → Traer del show.")]))}
+const vacio=t=>el("p",{class:"nota",style:"grid-column:1/-1;margin:0"},t);
 function bFav(f){
- if(f.modo==="hold"){const b=el("button",{class:"ficha hold"},f.nombre,el("small",{},"Mantén oprimido · "+f.ejec));
-  b.onpointerdown=e=>{if(!e.button)aprieta(b,f.ejec)};b.onkeydown=e=>{if(e.key===" "||e.key==="Enter"){e.preventDefault();if(!e.repeat)aprieta(b,f.ejec)}};b.oncontextmenu=e=>e.preventDefault();return b}
- if(f.modo==="onoff")return el("div",{class:"ficha par"},el("span",{},f.nombre,el("small",{},"Ejecutor "+f.ejec)),el("div",{class:"fila"},el("button",{"aria-label":"Encender "+f.nombre,onclick:()=>manda("Go Executor "+f.ejec)},"Go"),el("button",{"aria-label":"Apagar "+f.nombre,onclick:()=>manda("Off Executor "+f.ejec)},"Off")));
- return el("button",{class:"ficha",onclick:()=>{if(f.confirmar&&!confirm("¿Lanzar «"+f.nombre+"»?"))return;corre(f.cmd)}},f.nombre,el("small",{},f.cmd))}
-function pFavs(){$("#favs").replaceChildren(...(C.favoritos.length?C.favoritos.map(bFav):[vacio("Crea aquí tus accesos rápidos desde Ajustes → Mis botones.")]));
- const MM=C.macros.filter(m=>!/color picker/i.test(m.nombre));
- $("#macros").replaceChildren(...(MM.length?MM.map(m=>el("button",{class:"ficha",onclick:()=>{if(confirm("¿Lanzar la macro «"+m.nombre+"»?"))manda("Go Macro "+m.n)}},m.nombre,el("small",{},"Macro "+m.n))):[vacio("Aún no hay macros.")]))}
+ if(f.modo==="hold"){const b=el("button",{class:"pad hold"},f.nombre,el("small",{},"Mantén · "+f.ejec));b.onpointerdown=e=>{if(!e.button)aprieta(b,f.ejec)};b.onkeydown=e=>{if(e.key===" "||e.key==="Enter"){e.preventDefault();if(!e.repeat)aprieta(b,f.ejec)}};b.oncontextmenu=e=>e.preventDefault();return b}
+ if(f.modo==="onoff")return el("div",{class:"pad par"},f.nombre,el("div",{},el("button",{"aria-label":"Encender "+f.nombre,onclick:()=>manda("Go Executor "+f.ejec)},"Go"),el("button",{"aria-label":"Apagar "+f.nombre,onclick:()=>manda("Off Executor "+f.ejec)},"Off")));
+ return el("button",{class:"pad",onclick:()=>{if(f.confirmar&&!confirm("¿Lanzar «"+f.nombre+"»?"))return;corre(f.cmd)}},f.nombre,el("small",{},f.cmd))}
+function pVivo(){$("#favs").replaceChildren(...(C.favoritos.length?C.favoritos.map(bFav):[vacio("Agrega humo, destellos o macros desde Ajustes → Botones de En vivo.")]));
+ const M=C.macros.filter(m=>!/color picker/i.test(m.nombre));$("#macros").replaceChildren(...(M.length?M.map(m=>el("button",{class:"pad",onclick:()=>{if(confirm("¿Lanzar la macro «"+m.nombre+"»?"))manda("Go Macro "+m.n)}},m.nombre,el("small",{},"Macro "+m.n))):[vacio("No hay macros.")]));
+ const l=C.ejecutores.slice().sort((a,b)=>a.p-b.p||a.n-b.n);$("#execs").replaceChildren(...(l.length?l.map(x=>{const id=x.p+"."+x.n,d=el("div",{class:"fad v"}),c=el("div",{class:"ex"},el("b",{title:x.nombre},x.nombre));
+  if(x.n<=90){c.append(d);const f=fader(d,true,x.nombre,v=>{vex[id]=v;suave("e"+id,"cmd",{cmd:"Executor "+id+" At "+v})});if(vex[id]!=null)f.pinta(vex[id])}
+  c.append(el("button",{onclick:()=>manda("Go Executor "+id)},"Go"),el("button",{onclick:()=>manda("Off Executor "+id)},"Off"),el("small",{},id));return c}):[vacio("Aún no hay ejecutores. Usa Ajustes → Traer del show.")]))}
+/* ajustes */
 function filaFav(f={}){const m=f.modo||"cmd",sl=el("select",{"aria-label":"Tipo"},...[["hold","Mantener oprimido"],["onoff","Go y Off"],["cmd","Comando"]].map(o=>el("option",{value:o[0]},o[1])));sl.value=m;
  const v=el("input",{"aria-label":"Ejecutor o comando",value:(m==="cmd"?f.cmd:f.ejec)||"",spellcheck:"false"}),k=el("input",{type:"checkbox",style:"min-height:0"});k.checked=!!f.confirmar;const kl=el("label",{class:"fila",style:"gap:6px"},k,"Confirmar");
- const aj=()=>{v.placeholder=sl.value==="cmd"?"Go Macro 1":"1.120";kl.style.visibility=sl.value==="cmd"?"":"hidden"};sl.onchange=aj;aj();
- const r=el("div",{class:"fav"},el("input",{"aria-label":"Nombre",placeholder:"Nombre",value:f.nombre||""}),sl,v,kl,el("button",{onclick:()=>r.remove()},"Quitar"));$("#edfav").append(r)}
+ const a=()=>{v.placeholder=sl.value==="cmd"?"Go Macro 1":"1.120";kl.style.visibility=sl.value==="cmd"?"":"hidden"};sl.onchange=a;a();
+ const r=el("div",{class:"fav"},el("input",{"aria-label":"Nombre",placeholder:"Nombre",value:f.nombre||""}),sl,v,kl,el("button",{class:"lim",onclick:()=>r.remove()},"Quitar"));$("#edfav").append(r)}
 $("#masfav").onclick=()=>filaFav();
 $("#gfav").onclick=async()=>{const f=[];for(const r of $$("#edfav .fav")){const i=r.querySelectorAll("input"),modo=r.querySelector("select").value,v=i[1].value.trim(),nombre=i[0].value.trim()||v;if(!v)continue;
  if(modo==="cmd")f.push({nombre,modo,cmd:v,confirmar:i[2].checked});else{if(!/^\d+\.\d+$/.test(v))return aviso("«"+nombre+"»: escribe página.ejecutor, por ejemplo 1.120.");f.push({nombre,modo,ejec:v,cmd:"Toggle Executor "+v})}}
  try{carga((await api("config",{favoritos:f})).config);aviso("Botones guardados.",true)}catch(e){aviso(e.message)}};
-function carga(c){C=c;const ids=new Set(C.grupos.map(g=>g.n));[...sel].forEach(n=>ids.has(n)||sel.delete(n));$("#edfav").replaceChildren();C.favoritos.forEach(filaFav);$("#pag").value=C.pagina||1;pGrupos();pPresets();pExecs();pFavs()}
-async function conecta(d){const b=[$("#bcon"),$("#bdemo")];b.forEach(x=>x.disabled=true);$("#bcon").textContent="Conectando…";try{const r=await api("conectar",d);vex={};gm.pinta(null);finNegro();carga(r.config);if(!r.ok)aviso(r.error||"No se pudo conectar.");else{aviso("");await sondeo();if(!C.grupos.length)await importa();ver(C.favoritos.length?"operar":C.grupos.length?"zonas":"ajustes")}}catch(e){aviso(e.message)}b.forEach(x=>x.disabled=false);$("#bcon").textContent="Conectar"}
+function carga(c){C=c;const ids=new Set(C.grupos.map(g=>g.n));[...sel].forEach(n=>ids.has(n)||sel.delete(n));$("#edfav").replaceChildren();C.favoritos.forEach(filaFav);$("#pag").value=C.pagina||1;pGrupos();pPanel();pVivo();pAire();pLooks();estados()}
+function ver(s){$$("section").forEach(x=>x.classList.toggle("ver",x.id===s));$$("nav button").forEach(b=>b.setAttribute("aria-current",b.dataset.s===s));$("main").scrollTop=0}
+$$("nav button").forEach(b=>b.onclick=()=>ver(b.dataset.s));
+let leyendo=false;
+async function conecta(d){const b=[$("#bcon"),$("#bdemo")];b.forEach(x=>x.disabled=true);$("#bcon").textContent="Conectando…";try{const r=await api("conectar",d);vex={};gm.pinta(null);finNegro();carga(r.config);if(!r.ok)aviso(r.error||"No se pudo conectar.");else{aviso("");await sondeo();if(!C.grupos.length||!C.efectos.length)await importa();ver(C.grupos.length?"vivo":"ajustes")}}catch(e){aviso(e.message)}b.forEach(x=>x.disabled=false);$("#bcon").textContent="Conectar"}
 $("#fcon").onsubmit=e=>{e.preventDefault();conecta({ip:$("#ip").value,usuario:$("#usuario").value,clave:$("#clave").value})};
 $("#bdemo").onclick=()=>conecta({demo:true});
 $("#bdes").onclick=async()=>{try{carga((await api("desconectar")).config);sondeo()}catch(e){aviso(e.message)}};
-async function importa(){const b=$("#bimp"),o=$("#impres");b.disabled=true;o.textContent="Leyendo el show…";try{const r=await api("importar",{pagina:+$("#pag").value});carga(r.config);const n=r.cuenta;o.textContent=n.grupos+n.macros+n.presets+n.ejecutores?`${n.grupos} grupos, ${n.presets} presets, ${n.ejecutores} ejecutores, ${n.macros} macros`:"No llegó ningún nombre. Mira la respuesta en Comandos y revisa los permisos del usuario."}catch(e){o.textContent="";aviso(e.message)}b.disabled=false}
+async function importa(){const o=$("#impres");leyendo=true;$("#bimp").disabled=true;o.textContent="Leyendo el show…";try{const r=await api("importar",{pagina:+$("#pag").value});carga(r.config);const n=r.cuenta;o.textContent=n.grupos+n.macros+n.presets+n.ejecutores?`${n.grupos} grupos, ${n.presets} presets, ${n.efectos} efectos, ${n.ejecutores} ejecutores, ${n.macros} macros`:"No llegó ningún nombre. Mira la respuesta en Comandos y revisa los permisos del usuario."}catch(e){o.textContent="";aviso(e.message)}leyendo=false;estados()}
 $("#bimp").onclick=importa;
+$("#buscar").onclick=async()=>{const b=$("#buscar");b.disabled=true;$("#actmsg").textContent="Buscando…";try{await api("buscar");await sondeo()}catch(e){aviso(e.message)}b.disabled=false};
+$("#nueva").onclick=async()=>{if(!confirm("La app se reinicia y tendrás que conectarte otra vez. Los efectos se detienen y las luces quedan fijas.\n\n¿Reiniciar ahora?"))return;try{await api("reiniciar");aviso("Actualizando…",true)}catch(e){aviso(e.message)}};
+/* comandos */
 const hist=[];let hi=0;$("#fcmd").onsubmit=e=>{e.preventDefault();const c=$("#cmd").value.trim();if(c&&corre(c)){hist.push(c);hi=hist.length;$("#cmd").value=""}};
 $("#cmd").onkeydown=e=>{if(e.key==="ArrowUp"&&hi>0){e.preventDefault();$("#cmd").value=hist[--hi]}else if(e.key==="ArrowDown"&&hi<hist.length){e.preventDefault();$("#cmd").value=hist[++hi]||""}};
-$("#buscar").onclick=async()=>{const b=$("#buscar");b.disabled=true;$("#actmsg").textContent="Buscando…";try{await api("buscar");await sondeo()}catch(e){aviso(e.message)}b.disabled=false};
-$("#nueva").onclick=async()=>{if(!confirm("La app se reinicia y tendrás que conectarte otra vez. Las luces quedan como están.\n\n¿Reiniciar ahora?"))return;try{await api("reiniciar");aviso("Actualizando…",true)}catch(e){aviso(e.message)}};
-let son=false;async function sondeo(){if(son)return;son=true;try{const r=await fetch("/api/estado?desde="+ult,{headers:{"X-Luces":TOKEN}});if(r.status===403)return location.reload();E=await r.json();
+/* tempo */
+let taps=[];function tap(){const t=performance.now();taps=taps.filter(x=>t-x<2500).slice(-7);if(taps.length&&t-taps[taps.length-1]>2000)taps=[];taps.push(t);if(taps.length>2)orden("bpm",{bpm:Math.max(30,Math.min(240,60000*(taps.length-1)/(t-taps[0]))),ahora:true})}
+$("#tap").onpointerdown=tap;$("#tap").onkeydown=e=>{if((e.key==="Enter"||e.key===" ")&&!e.repeat)tap()};
+$("#bpm").onchange=e=>{const v=+e.target.value;if(v)orden("bpm",{bpm:v});e.target.blur()};
+addEventListener("keydown",e=>{if(e.key.toLowerCase()==="t"&&!e.repeat&&!e.metaKey&&!e.ctrlKey&&!e.altKey&&!/INPUT|SELECT/.test(e.target.tagName))tap()});
+/* vista viva: cada grupo y cada tarjeta muestran lo que está pasando */
+const quieto=matchMedia("(prefers-reduced-motion:reduce)");let cuadro=0;
+function anima(){requestAnimationFrame(anima);if(++cuadro%2)return;const p=pos(),fr=p-Math.floor(p);$("#luzb").style.opacity=quieto.matches?.5:Math.max(.15,1-fr*1.5);if(!$("#crear").classList.contains("ver"))return;
+ const D={},K={};S.base.forEach(([g,a,v])=>{if(a==="dim")D[g]=v;if(a==="p4")K[g]=v});S.efectos.forEach(e=>{const v=valores(e,e.grupos.length,p,S.bpm);e.grupos.forEach((g,i)=>(ESC.includes(e.tipo)?K:D)[g]=v[i])});
+ luces.forEach((b,g)=>{b.style.opacity=D[g]!=null?D[g]/100:K[g]!=null?1:0;b.style.background=K[g]!=null?cssP(K[g]):"#f4f2f6"});
+ if(tab==="fx"&&!quieto.matches)prev.forEach(([t,is])=>{const v=valores({tipo:t,tiempos:t==="respirar"||t==="ola"?4:1,min:8,max:100,...DEMO},5,p,S.bpm);is.forEach((x,i)=>{if(ESC.includes(t))x.style.background=CDEMO[v[i]];else x.style.opacity=v[i]/100})})}
+anima();
+let son=false;function estados(){const c=E.estado==="conectado";document.body.classList.toggle("des",!c);$$("#vivo button,#crear button,#fcmd button,#tap,#negro,#soltar2").forEach(b=>{if(!["edl"].includes(b.id)&&!b.closest("#tabs"))b.disabled=!c&&!(b.closest("#looks")&&edl)});$("#bimp").disabled=!c||leyendo}
+async function sondeo(){if(son)return;son=true;try{const r=await fetch("/api/estado?desde="+ult,{headers:{"X-Luces":TOKEN}});if(r.status===403)return location.reload();E=await r.json();escena(E.escena);
  const L=$("#log"),abajo=L.scrollHeight-L.scrollTop-L.clientHeight<40;E.log.forEach(l=>{if(l.n<=ult)return;ult=l.n;L.append(el("div",{class:l.t},(l.t==="yo"?"> ":"")+l.x))});while(L.childElementCount>500)L.firstChild.remove();if(abajo)L.scrollTop=L.scrollHeight}
  catch(e){E={estado:"caido"}}finally{son=false}
- const c=E.estado==="conectado",d=$("#est");d.className=c?(E.login==="ok"?"ok":"med"):E.estado==="conectando"?"med":"";
- d.lastElementChild.textContent=E.estado==="caido"?"El programa está cerrado":c?(E.demo?"Demo, sin luces reales":E.login==="ok"?"Conectado":"Conectado, login sin confirmar: mira Comandos"):E.estado==="conectando"?"Conectando…":E.error||"Sin conexión";
- document.body.classList.toggle("des",!c);const nv=$("#nueva");nv.style.display=E.lista?"":"none";nv.textContent="Versión "+E.lista+" lista · Reiniciar";$("#ver").textContent=E.version||"";$("#actmsg").textContent=E.act||"";$$("#operar button,#zonas button,#fcmd button,#bimp,#negro,#soltar2").forEach(b=>{if(b.id!=="bimp"||!c||$("#impres").textContent!=="Leyendo el show…")b.disabled=!c})}
+ const c=E.estado==="conectado",d=$("#est");d.className=c?(E.login==="ok"?"ok":"med"):E.estado==="conectando"?"med":"";d.title=d.lastElementChild.textContent=E.estado==="caido"?"El programa está cerrado":c?(E.demo?"Demo, sin luces reales":E.login==="ok"?"Conectado":"Conectado, login sin confirmar: mira Comandos"):E.estado==="conectando"?"Conectando…":E.error||"Sin conexión";
+ const nv=$("#nueva");nv.style.display=E.lista?"":"none";nv.textContent="Reiniciar en "+E.lista;$("#ver").textContent=E.version||"";$("#actmsg").textContent=E.act||"";estados()}
 setInterval(sondeo,700);
-(async()=>{ver("ajustes");try{const r=await api("leer");carga(r.config);$("#ip").value=r.config.ip||"";$("#usuario").value=r.config.usuario||"";await sondeo();if(E.estado==="conectado")ver(C.favoritos.length?"operar":"zonas")}catch(e){aviso(e.message)}})();
+(async()=>{ver("ajustes");pPanel();pAire();try{const r=await api("leer");carga(r.config);$("#ip").value=r.config.ip||"";$("#usuario").value=r.config.usuario||"";await sondeo();if(E.estado==="conectado")ver("vivo")}catch(e){aviso(e.message)}})();
 </script></body></html>"""
 
 
@@ -815,6 +1207,7 @@ def main():
     url = "http://127.0.0.1:%d" % PUERTO_WEB
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
     threading.Thread(target=ma.vigilar, daemon=True).start()
+    threading.Thread(target=escena.girar, daemon=True).start()
     if act.carpeta:
         threading.Thread(target=act.siempre, daemon=True).start()
     if os.environ.get("LUCES_PADRE"):
