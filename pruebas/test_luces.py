@@ -186,6 +186,80 @@ class Pruebas(unittest.TestCase):
                 xml.dom.minidom.parseString(z.read(n))
             self.assertIn(b"INFIERNO BEAM 2", z.read("word/document.xml"))
 
+    def test_lamparas_y_orden(self):
+        self.abrir(); self.conectar()
+        self.api("poner", {"grupos": [-201, -202, 5], "attr": "dim", "val": 70})
+        self.assertEqual(sorted(self.ma.recibido), ["Fixture 201 + 202 At 70", "Group 5 At 70"])
+        self.api("poner", {"grupos": [-201], "attr": "dim", "val": 10})
+        self.api("poner", {"grupos": [5], "attr": "dim", "val": 99})
+        self.ma.recibido.clear()
+        self.api("parar", {"id": 0})
+        time.sleep(0.3)
+        self.assertEqual(self.ma.recibido, ["ClearAll", "Fixture 202 At 70", "Fixture 201 At 10", "Group 5 At 99"])
+
+    def test_cambio_suave(self):
+        self.abrir(); self.conectar()
+        self.api("look", {"id": "a", "base": [[-1, "dim", 0], [-2, "dim", 80]]})
+        self.ma.recibido.clear()
+        self.api("look", {"id": "b", "base": [[-1, "dim", 100], [-1, "p4", 3]], "suave": 1})
+        self.espera(lambda: "ClearAll" in self.ma.recibido, 4)
+        i = self.ma.recibido.index("ClearAll")
+        v = [int(x.split()[-1]) for x in self.ma.recibido[:i] if x.startswith("Fixture 1 At") and "Preset" not in x]
+        self.assertEqual(v, sorted(v)); self.assertGreater(len(v), 5); self.assertEqual(v[-1], 100)
+        self.assertIn("Fixture 2 At 0", self.ma.recibido[:i])
+        time.sleep(0.2)
+        self.assertEqual(self.ma.recibido[i:], ["ClearAll", "Fixture 1 At 100", "Fixture 1 At Preset 4.3"])
+
+    def test_automatico(self):
+        self.abrir(); self.conectar()
+        self.api("bpm", {"bpm": 240})
+        L = [{"id": x, "base": [[-1, "p4", n]]} for x, n in (("a", 1), ("b", 2))]
+        self.api("auto", {"looks": L, "compases": 1})
+        self.espera(lambda: "Fixture 1 At Preset 4.2" in self.ma.recibido, 4)
+        self.espera(lambda: self.ma.recibido.count("Fixture 1 At Preset 4.1") > 1, 4)
+        self.api("look", L[0])
+        self.assertIsNone(self.api("estado?desde=0")["escena"]["auto"])
+
+    def test_remoto_con_pin(self):
+        self.abrir(LUCES_PUERTO_REMOTO="0"); self.conectar()
+        r = self.api("remoto", {"activo": True})["remoto"]
+        local, tok = self.url, self.token
+        self.url = "http://127.0.0.1:" + r["url"].rsplit(":", 1)[1]
+        self.assertNotIn(tok, self.web.open(self.url).read().decode())
+        def codigo(ruta, datos, **c):
+            try:
+                self.api(ruta, datos, **c); return 200
+            except urllib.error.HTTPError as e:
+                e.close(); return e.code
+        self.assertEqual(codigo("poner", {"grupos": [1], "attr": "dim", "val": 5}), 403)     # el pase local no sirve
+        self.assertEqual(codigo("entrar", {"pin": "x"}), 403)
+        self.token = self.api("entrar", {"pin": r["pin"]})["pase"]
+        self.assertEqual(codigo("poner", {"grupos": [1], "attr": "dim", "val": 5}), 200)
+        for ruta, d in (("cmd", {"cmd": "Delete Group 1"}), ("cmd", {"cmd": "Go Executor 1.1 ; Delete Group 1"}), ("config", {"looks": []}), ("conectar", {}), ("copia", {}), ("remoto", {})):
+            self.assertEqual(codigo(ruta, d), 403, ruta)
+        self.assertEqual(codigo("cmd", {"cmd": "Go Executor 1.120"}), 200)
+        self.assertNotIn("usuario", self.api("leer", {})["config"])
+        self.assertEqual(codigo("leer", {}, Host="malo.com"), 403)
+        # el humo del iPad se apaga solo aunque el Mac siga vivo
+        self.ma.recibido.clear()
+        self.api("boton", {"ejec": "1.120", "abajo": True})
+        self.url, self.token = local, tok
+        for _ in range(12):
+            self.api("estado?desde=0"); time.sleep(0.4)
+        self.assertIn("Off Executor 1.120", self.ma.recibido)
+        for _ in range(5):
+            pass
+        self.api("remoto", {"activo": False})
+
+    def test_pin_se_bloquea(self):
+        self.abrir(LUCES_PUERTO_REMOTO="0")
+        r = self.api("remoto", {"activo": True})["remoto"]
+        self.url = "http://127.0.0.1:" + r["url"].rsplit(":", 1)[1]
+        for pin in ["malo"] * 5 + [r["pin"]]:
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                self.api("entrar", {"pin": pin})
+            e.exception.close()
+
     def publicar(self, version, malo=False):
         d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d, True)
         cod = re.sub(r'VERSION = "[^"]+"', 'VERSION = "%s"' % version, CODIGO, count=1).encode()

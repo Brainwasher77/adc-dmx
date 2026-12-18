@@ -22,12 +22,30 @@ Telnet no cifra la contraseña: usa una que no tengas en otro lado y no abras el
 
 ## Cómo se usa
 
-- **En vivo:** looks, botones y ejecutores para la noche.
-- **Crear:** eliges luces, les das color o un efecto, y lo guardas como look.
-- **Luces:** lee el patch de la consola (universo, dirección, tipo) y guarda un informe en Word en `~/ADC-DMX`.
+- **En vivo:** looks por momento de la noche, modo automático, botones y ejecutores.
+- **Crear:** eliges luces en el mapa, les das color o un efecto, y lo guardas como look.
+- **Luces:** lee el patch de la consola y guarda un informe en Word en `~/ADC-DMX`.
 - **Soltar todo:** quita lo que puso la app y vuelve a mandar el show de la consola.
 
-Los efectos de la app se mueven entre grupos y los calcula el Mac. Los efectos guardados en el show los mueve la consola.
+### Zonas del lugar
+
+En **Ajustes → Zonas y luces del lugar**, una línea por zona con los ID de fixture:
+
+```
+Piso 1 / Pista: wash 201-206; beam 1-4; laser 401
+Piso 1 / Barra: par 10, 11, 12=Neón
+Video / Resolume: video 7010=Visuales
+```
+
+Los tipos que digan láser piden confirmar antes de prender y nunca entran al modo automático.
+
+### iPad y celular
+
+**Ajustes → iPad y celular** abre un servidor en la red local (puerto 8766) protegido con PIN. Solo permite operar: no puede cambiar la conexión, los ajustes ni mandar comandos libres. La conexión no va cifrada; no la uses en redes de invitados.
+
+### Controlador MIDI
+
+Conecta el controlador en modo MIDI y asígnalo en **Ajustes → Controlador MIDI**.
 
 ## Actualizaciones
 
@@ -38,7 +56,7 @@ Se actualiza `luces.py` (interfaz y conexión). Los cambios en la ventana nativa
 ## Publicar una versión
 
 1. Cambia `VERSION` en `luces.py` y súbelo a `main`.
-2. En GitHub, **Releases → Draft a new release**, crea la etiqueta `v4.0.1` (igual a `VERSION`) y publica.
+2. En GitHub, **Releases → Draft a new release**, crea la etiqueta `v5.0.1` (igual a `VERSION`) y publica.
 
 GitHub prueba, compila y adjunta los archivos en unos minutos.
 

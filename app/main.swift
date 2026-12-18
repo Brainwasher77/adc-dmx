@@ -1,5 +1,6 @@
 // ADC-DMX: ventana nativa. Arranca luces.py por dentro y lo cierra al salir.
 import Cocoa
+import CoreMIDI
 import WebKit
 
 final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDelegate {
@@ -10,6 +11,9 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
     var fallos = 0
     var puerto = 0
     var despierto: NSObjectProtocol?
+    var cliente = MIDIClientRef()
+    var entrada = MIDIPortRef()
+    var conectadas = Set<MIDIEndpointRef>()
     let carpeta = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("ADC-DMX")
     var incluido: String { Bundle.main.path(forResource: "luces", ofType: "py")! }
@@ -33,6 +37,7 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
         ventana.setFrameAutosaveName("principal")
         ventana.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        midi()
         arrancar()
     }
 
@@ -128,6 +133,47 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
         cerrando = true
         NSApp.terminate(nil)
     }
+
+    // MARK: MIDI. Escucha todos los controladores y se lo pasa a la interfaz.
+    func midi() {
+        MIDIClientCreateWithBlock("ADC-DMX" as CFString, &cliente) { [weak self] n in
+            if n.pointee.messageID == .msgSetupChanged { DispatchQueue.main.async { self?.fuentes() } }
+        }
+        MIDIInputPortCreateWithBlock(cliente, "Entrada" as CFString, &entrada) { [weak self] lista, _ in
+            var js = ""
+            for p in lista.unsafeSequence() {
+                let n = min(Int(p.pointee.length), 256)
+                let b = withUnsafeBytes(of: p.pointee.data) { Array($0.prefix(n)) }
+                var i = 0
+                while i < b.count {
+                    let s = b[i]
+                    if s >= 0x80 && s < 0xC0 && i + 2 < b.count {
+                        js += "window.midi&&midi(\(s),\(b[i + 1] & 127),\(b[i + 2] & 127));"
+                        i += 3
+                    } else { i += 1 }
+                }
+            }
+            if !js.isEmpty { DispatchQueue.main.async { self?.web.evaluateJavaScript(js, completionHandler: nil) } }
+        }
+    }
+
+    func fuentes() {
+        var nombres: [String] = []
+        var vivas = Set<MIDIEndpointRef>()
+        for i in 0..<MIDIGetNumberOfSources() {
+            let f = MIDIGetSource(i)
+            vivas.insert(f)
+            if !conectadas.contains(f) { MIDIPortConnectSource(entrada, f, nil) }
+            var t: Unmanaged<CFString>?
+            if MIDIObjectGetStringProperty(f, kMIDIPropertyDisplayName, &t) == noErr, let t = t { nombres.append(t.takeRetainedValue() as String) }
+        }
+        conectadas = vivas
+        if let d = try? JSONSerialization.data(withJSONObject: nombres), let j = String(data: d, encoding: .utf8) {
+            web.evaluateJavaScript("window.midiListo&&midiListo(\(j))", completionHandler: nil)
+        }
+    }
+
+    func webView(_ w: WKWebView, didFinish n: WKNavigation!) { fuentes() }
 
     // MARK: ventana
     func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }

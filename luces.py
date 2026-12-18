@@ -27,10 +27,11 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "4.1.0"
+VERSION = "5.0.0"
 REPO = "Brainwasher77/adc-dmx"
 PUERTO_WEB = int(os.environ.get("LUCES_PUERTO", "8765"))
 PUERTO_MA = 30000
+PUERTO_REMOTO = int(os.environ.get("LUCES_PUERTO_REMOTO", "8766"))
 ARCHIVO = os.path.expanduser(os.environ.get("LUCES_CONFIG", "~/.adc-dmx.json"))
 ANTERIOR = os.path.expanduser(os.environ.get("LUCES_CONFIG_ANTERIOR", "~/.luces-adc.json"))
 TOKEN = secrets.token_urlsafe(24)
@@ -41,7 +42,8 @@ TIPOS_PRESET = {"2": "Posición", "3": "Gobo", "4": "Color", "5": "Beam"}
 def config_vacia():
     return {"ip": "", "usuario": "", "pagina": 1, "grupos": [], "macros": [],
             "presets": [], "ejecutores": [], "favoritos": [],
-            "looks": [], "efectos": []}
+            "looks": [], "efectos": [],
+            "lugar": "", "posiciones": {}, "midi": {}, "ritmo": 50}
 
 
 def leer_config():
@@ -81,9 +83,9 @@ class MA:
         self.log = collections.deque(maxlen=600)
         self.n = 0
         self.gen = 0
-        self.oprimidos = set()    # botones de mantener que están abajo
+        self.oprimidos = {}       # botones de mantener que están abajo -> quién los tiene
         self.por_apagar = set()   # Off que todavía no han salido
-        self.ultimo_sondeo = time.time()
+        self.sondeos = {}         # última señal de vida de cada pantalla
         self.ecos = collections.deque(maxlen=400)   # comandos de efectos que no se muestran
         self.escena = None
         self.captura = None     # líneas @@ mientras se lee el patch
@@ -239,16 +241,16 @@ class MA:
         self.anotar("yo", (cmd[:60] + "…") if callado else cmd)
 
     # ---- botones de mantener: el Off siempre sale, aunque la página se cierre ----
-    def oprimir(self, ej):
+    def oprimir(self, ej, quien=""):
         with self.lock:
             self.por_apagar.discard(ej)
-            self.ultimo_sondeo = time.time()
+            self.sondeos[quien] = time.time()
             self.enviar("Go Executor " + ej)
-            self.oprimidos.add(ej)
+            self.oprimidos[ej] = quien
 
-    def soltar(self, ej):
+    def soltar(self, ej, quien=""):
         with self.lock:
-            self.oprimidos.discard(ej)
+            self.oprimidos.pop(ej, None)
             self.por_apagar.add(ej)
         self.apagar_pendientes()
 
@@ -267,16 +269,17 @@ class MA:
         while True:
             time.sleep(0.3)
             with self.lock:
-                if self.oprimidos and time.time() - self.ultimo_sondeo > 3:
-                    self.por_apagar |= self.oprimidos
-                    self.oprimidos.clear()
+                for ej, quien in list(self.oprimidos.items()):
+                    if time.time() - self.sondeos.get(quien, 0) > 3:
+                        self.por_apagar.add(ej)
+                        del self.oprimidos[ej]
             if self.por_apagar:
                 self.apagar_pendientes()
 
     def desconectar(self):
         self.escena.estabilizar()
         with self.lock:
-            self.por_apagar |= self.oprimidos
+            self.por_apagar |= set(self.oprimidos)
             self.apagar_pendientes()
             self.oprimidos.clear()
             self.por_apagar.clear()
@@ -531,18 +534,23 @@ def valores(ef, pos, bpm):
 
 
 class Escena:
-    """Lo que la app tiene puesto sobre el show: valores fijos y efectos en marcha."""
+    """Lo que la app tiene puesto sobre el show: valores fijos y efectos en marcha.
+
+    Cada destino es un número: positivo es un grupo, negativo es una lámpara (fixture).
+    """
 
     def __init__(self, consola):
         self.ma = consola
         self.lock = threading.RLock()
         self.n = 0
         self.bpm, self.pos0, self.t0 = 120.0, 0.0, time.monotonic()
+        self.limite = 50
         self.olvidar()
 
     def olvidar(self):
         with self.lock:
             self.base, self.efectos, self.ultimo, self.look = {}, [], {}, ""
+            self.cambio, self.auto = None, None
 
     def pos(self):
         return self.pos0 + (time.monotonic() - self.t0) * self.bpm / 60.0
@@ -557,18 +565,33 @@ class Escena:
         with self.lock:
             return {"base": [[g, a, v] for (g, a), v in sorted(self.base.items())],
                     "efectos": [dict(e) for e in self.efectos],
-                    "bpm": self.bpm, "pos": self.pos(), "look": self.look}
+                    "bpm": self.bpm, "pos": self.pos(), "look": self.look,
+                    "cambiando": bool(self.cambio),
+                    "auto": self.auto and {"momento": self.auto["momento"], "compases": self.auto["compases"],
+                                           "faltan": max(0, self.auto["sigue"] - self.pos()) / 4.0}}
 
     # ---- comandos
     @staticmethod
-    def comandos(cambios):
-        juntos = {}
+    def comandos(cambios, en_orden=False):
+        """Junta los destinos que reciben lo mismo. En orden, lo último que se tocó manda."""
+        juntos, previa = [], {}
         for (g, a), v in cambios.items():
-            juntos.setdefault((a, v), []).append(g)
+            k = (a, v, g < 0)
+            if en_orden:
+                if not juntos or juntos[-1][0] != k:
+                    juntos.append((k, []))
+                juntos[-1][1].append(abs(g))
+            else:
+                if k not in previa:
+                    previa[k] = (k, [])
+                    juntos.append(previa[k])
+                previa[k][1].append(abs(g))
+        if not en_orden:
+            juntos.sort(key=lambda x: (x[0][0] != "ef", x[0][2], x[0][0], x[0][1]))
         sal = []
-        for (a, v), gs in sorted(juntos.items(), key=lambda x: (x[0][0] != "ef", x[0])):
+        for (a, v, lampara), gs in juntos:
             destino = str(v) if a == "dim" else "Effect %d" % v if a == "ef" else "Preset %s.%d" % (a[1], v)
-            sal.append("Group %s At %s" % (" + ".join(str(g) for g in sorted(gs)), destino))
+            sal.append("%s %s At %s" % ("Fixture" if lampara else "Group", " + ".join(str(g) for g in sorted(gs)), destino))
         return sal
 
     def _ocupados(self):
@@ -583,16 +606,22 @@ class Escena:
         oc = self._ocupados()
         fijos = {k: v for k, v in self.base.items() if k not in oc}
         mov = self._instante()
-        self.ma.enviar_lote(["ClearAll"] + self.comandos({**fijos, **mov}))
+        self.ma.enviar_lote(["ClearAll"] + self.comandos(fijos, True) + self.comandos(mov))
         self.ultimo = mov
 
     def _instante(self):
         p, sal = self.pos(), {}
         for e in self.efectos:
-            a = self.atributo(e)
+            a, n = self.atributo(e), len(e["grupos"])
+            q = 1 if n <= 4 else 5 if n <= 8 else 10     # muchas luces: escalones más grandes, menos comandos
             for g, v in zip(e["grupos"], valores(e, p, self.bpm)):
-                sal[(g, a)] = v
+                sal[(g, a)] = v if a != "dim" or q == 1 else min(100, int(round(v / float(q))) * q)
         return sal
+
+    def _medio(self):
+        """Valores del cambio suave en este instante, y si ya terminó."""
+        f = min(1.0, (time.monotonic() - self.cambio["t0"]) / self.cambio["dur"])
+        return {k: int(round(de + (a - de) * f)) for k, (de, a) in self.cambio["dims"].items()}, f >= 1
 
     # ---- acciones
     def _quitar(self, grupos, atributo):
@@ -607,12 +636,20 @@ class Escena:
             if atributo not in ATRIBUTOS or not grupos:
                 raise ValueError("elige al menos un grupo")
             valor = max(0, min(100, valor)) if atributo == "dim" else max(1, min(9999, valor))
+            self._cerrar_cambio()
             self.ma.enviar_lote(self.comandos({(g, atributo): valor for g in grupos}))
             self._quitar(grupos, atributo)
             for g in grupos:
+                self.base.pop((g, atributo), None)
                 self.base[(g, atributo)] = valor
                 self.ultimo.pop((g, atributo), None)
             self.look = ""
+
+    def _cerrar_cambio(self):
+        """Si alguien toca algo a mitad de un cambio suave, se completa ya."""
+        if self.cambio:
+            self.cambio = None
+            self._rehacer()
 
     def validar(self, d):
         t = d.get("tipo")
@@ -632,6 +669,7 @@ class Escena:
     def iniciar(self, d):
         with self.lock:
             e = self.validar(d)
+            self._cerrar_cambio()
             viejo = next((x for x in self.efectos if x["id"] == d.get("id")), None)
             if viejo:
                 viejo.update({k: e[k] for k in ("tiempos", "min", "max", "colores")})
@@ -646,6 +684,7 @@ class Escena:
     def parar(self, ident=None):
         with self.lock:
             self.ma.comprobar()
+            self.cambio = None
             self.efectos = [e for e in self.efectos if ident is not None and e["id"] != ident]
             self.look = ""
             self._rehacer()
@@ -653,8 +692,9 @@ class Escena:
     def soltar(self, grupos=None):
         with self.lock:
             self.ma.comprobar()
+            self.cambio = None
             if grupos is None:
-                self.base, self.efectos = {}, []
+                self.base, self.efectos, self.auto = {}, [], None
             else:
                 grupos = limpiar_grupos(grupos)
                 self.base = {k: v for k, v in self.base.items() if k[0] not in grupos}
@@ -663,28 +703,72 @@ class Escena:
             self.look = ""
             self._rehacer()
 
-    def aplicar(self, look):
+    def aplicar(self, look, suave=0.0, desde_auto=False):
         with self.lock:
             self.ma.comprobar()
             base = {}
             for g, a, v in look.get("base") or []:
-                if a in ATRIBUTOS:
-                    base[(int(g), a)] = int(v)
+                if a in ATRIBUTOS and int(g):
+                    base[(int(g), a)] = max(0, min(100, int(v))) if a == "dim" else max(1, min(9999, int(v)))
             efectos = [self.validar(e) for e in look.get("efectos") or []]
             if not base and not efectos:
                 raise ValueError("ese look está vacío")
             for e in efectos:
                 self.n += 1
                 e["id"] = self.n
-            self.base, self.efectos = base, efectos
-            if look.get("bpm") and efectos:
+            antes = dict(self.base)
+            antes.update(self.ultimo)
+            if self.cambio:
+                antes.update(self._medio()[0])
+            self.base, self.efectos, self.cambio = base, efectos, None
+            if look.get("bpm") and efectos and not desde_auto:
                 self.tempo(look["bpm"])
+            if not desde_auto:
+                self.auto = None
             self.look = str(look.get("id") or "")
-            self._rehacer()
+            oc = self._ocupados()
+            suave = max(0.0, min(30.0, float(suave or 0)))
+            dims = {k: (antes[k], v) for k, v in base.items()
+                    if k[1] == "dim" and k not in oc and k in antes and antes[k] != v} if suave else {}
+            if suave:   # las luces que salen bajan a 0 y al final se sueltan
+                dims.update({k: (v, 0) for k, v in antes.items() if k[1] == "dim" and k not in base and k not in oc and v})
+            if not dims:
+                return self._rehacer()
+            self.cambio = {"dims": dims, "t0": time.monotonic(), "dur": suave}
+            self.ma.enviar_lote(self.comandos({k: v for k, v in base.items() if k not in oc and k not in dims}, True))
+            self.ultimo = {k: de for k, (de, _) in dims.items()}
+
+    def automatico(self, d):
+        """Cambia de look cada cierto número de compases."""
+        with self.lock:
+            if not d or not d.get("looks"):
+                self.auto = None
+                return
+            compases = max(1, min(256, int(d.get("compases") or 8)))
+            a = {"looks": d["looks"][:60], "i": 0, "compases": compases, "suave": d.get("suave") or 0,
+                 "momento": str(d.get("momento") or "")[:40], "sigue": self.pos() + compases * 4}
+            self.aplicar(a["looks"][0], a["suave"], True)
+            self.auto = a
+
+    def _avanzar(self):
+        a = self.auto
+        if a and len(a["looks"]) > 1 and self.pos() >= a["sigue"]:
+            a["i"] = (a["i"] + 1) % len(a["looks"])
+            a["sigue"] = self.pos() + a["compases"] * 4
+            try:
+                self.aplicar(a["looks"][a["i"]], a["suave"], True)
+            except (ValueError, TypeError, KeyError):
+                pass
 
     def estabilizar(self):
         """Al cerrar: nada queda a medias ni a oscuras por un efecto congelado."""
         with self.lock:
+            self.auto = None
+            if self.cambio and self.ma.estado == "conectado":
+                try:
+                    self._cerrar_cambio()
+                except OSError:
+                    pass
             fin = {(g, "dim"): e["max"] for e in self.efectos if e["tipo"] in EF_DIM for g in e["grupos"]}
             if fin and self.ma.estado == "conectado":
                 try:
@@ -700,23 +784,30 @@ class Escena:
             oc = self._ocupados()
             fijos = {k: v for k, v in self.base.items() if k not in oc}
             if fijos:
-                self.ma.enviar_lote(self.comandos(fijos))
+                self.ma.enviar_lote(self.comandos(fijos, True))
 
     def girar(self):
         while True:
             espera = 1 / 12.0
             with self.lock:
-                if self.efectos and self.ma.estado == "conectado":
-                    ahora = self._instante()
-                    cambios = {k: v for k, v in ahora.items() if self.ultimo.get(k) != v}
-                    if cambios:
-                        c = self.comandos(cambios)
-                        try:
+                if self.ma.estado == "conectado" and (self.efectos or self.cambio or self.auto):
+                    try:
+                        self._avanzar()
+                        ahora, fin = self._instante(), False
+                        if self.cambio:
+                            medio, fin = self._medio()
+                            ahora.update(medio)
+                        cambios = {k: v for k, v in ahora.items() if self.ultimo.get(k) != v}
+                        if cambios:
+                            c = self.comandos(cambios)
                             self.ma.enviar_lote(c, callado=True)
                             self.ultimo.update(cambios)
-                        except OSError:
-                            pass
-                        espera = max(espera, len(c) / 50.0)   # no saturar la consola
+                            espera = max(espera, len(c) / float(self.limite))   # no saturar la consola
+                        if fin:
+                            self.cambio = None
+                            self._rehacer()
+                    except OSError:
+                        pass
             time.sleep(espera)
 
 
@@ -726,9 +817,9 @@ def limpiar_grupos(g):
     sal = []
     for x in g:
         x = int(x)
-        if 1 <= x <= 9999 and x not in sal:
+        if 1 <= abs(x) <= 99999 and x not in sal:
             sal.append(x)
-    return sal[:60]
+    return sal[:120]
 
 
 # ------------------------------------------------------------------ informe de luces
@@ -979,6 +1070,64 @@ class Actualizador:
 
 
 # ------------------------------------------------------------------ web
+class Remoto:
+    """Entrada desde iPad o celular: apagada por defecto, con PIN y sin permisos de configuración."""
+
+    def __init__(self):
+        self.srv, self.pin, self.pases, self.fallos, self.hasta = None, "", set(), 0, 0
+        self.lock = threading.Lock()
+
+    def prender(self):
+        if self.srv:
+            return
+        for puerto in (PUERTO_REMOTO, 0):
+            try:
+                self.srv = Servidor(("0.0.0.0", puerto), WebRemota)
+                break
+            except OSError:
+                continue
+        self.pin = "%06d" % secrets.randbelow(1000000)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def apagar(self):
+        srv, self.srv = self.srv, None
+        self.pases.clear()
+        if srv:
+            srv.shutdown()
+            srv.server_close()
+
+    def entrar(self, pin):
+        with self.lock:
+            if time.time() < self.hasta:
+                return None
+            if secrets.compare_digest(str(pin).encode(), self.pin.encode()):
+                self.fallos = 0
+                pase = secrets.token_urlsafe(24)
+                self.pases.add(pase)
+                return pase
+            self.fallos += 1
+            if self.fallos >= 5:
+                self.fallos, self.hasta = 0, time.time() + 60
+            return None
+
+    def resumen(self):
+        if not self.srv:
+            return {"activo": False}
+        return {"activo": True, "pin": self.pin, "url": "http://%s:%d" % (mi_ip(), self.srv.server_address[1])}
+
+
+def mi_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect((ma.datos[0] if ma.datos and not ma.demo else "10.255.255.255", 9))
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+remoto = Remoto()
 ma = MA()
 informe = {"datos": None}
 escena = ma.escena = Escena(ma)
@@ -999,6 +1148,11 @@ class Web(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    remota = False
+
+    def _pase_ok(self):
+        return self.headers.get("X-Luces") == TOKEN
+
     def _host_ok(self):
         return self.headers.get("Host", "") in ("127.0.0.1:%d" % PUERTO_WEB, "localhost:%d" % PUERTO_WEB)
 
@@ -1017,16 +1171,17 @@ class Web(BaseHTTPRequestHandler):
         if not self._host_ok():
             return self._resp(403, {"error": "Host no permitido"})
         if self.path == "/":
-            return self._resp(200, HTML.replace("__TOKEN__", TOKEN).encode(), "text/html; charset=utf-8")
+            return self._resp(200, HTML.replace("__TOKEN__", TOKEN).replace("__REMOTA__", "false").encode(), "text/html; charset=utf-8")
         if self.path.startswith("/api/estado"):
-            if self.headers.get("X-Luces") != TOKEN:
+            if not self._pase_ok():
                 return self._resp(403, {"error": "Recarga la página"})
             m = re.search(r"desde=(\d+)", self.path)
-            ma.ultimo_sondeo = time.time()
+            ma.sondeos[self.headers.get("X-Luces")] = time.time()
             return self._resp(200, {"estado": ma.estado, "login": ma.login, "error": ma.error,
                                     "demo": ma.demo, "version": VERSION,
                                     "lista": act.lista, "act": act.mensaje,
-                                    "escena": escena.resumen(), "log": ma.desde(int(m.group(1)) if m else 0)})
+                                    "escena": escena.resumen(), "remoto": remoto.resumen() if not self.remota else None,
+                                    "log": ma.desde(int(m.group(1)) if m else 0) if not self.remota else []})
         return self._resp(404, {"error": "No existe"})
 
     def do_POST(self):
@@ -1036,7 +1191,7 @@ class Web(BaseHTTPRequestHandler):
             self.close_connection = True
             return self._resp(413, {"error": "Demasiado grande"})
         crudo = self.rfile.read(largo)
-        if not self._host_ok() or self.headers.get("X-Luces") != TOKEN:
+        if not self._host_ok() or not self._pase_ok():
             return self._resp(403, {"error": "Recarga la página"})
         try:
             d = json.loads(crudo or b"{}")
@@ -1052,18 +1207,21 @@ class Web(BaseHTTPRequestHandler):
                         conf["ip"], conf["usuario"] = ip, usuario
                         guardar_config(conf)
                     ok = ma.conectar(ip, PUERTO_MA, usuario, str(d.get("clave", "")))
+                escena.limite = conf_actual().get("ritmo") or 50
                 return self._resp(200, {"ok": ok, "error": ma.error, "config": conf_actual()})
             if self.path == "/api/desconectar":
                 ma.desconectar()
                 return self._resp(200, {"ok": True, "config": conf})
             if self.path == "/api/cmd":
                 cmd = str(d.get("cmd", ""))
+                if self.remota and not self.SEGURO.fullmatch(cmd):
+                    return self._resp(403, {"error": "Esto solo se puede hacer desde el Mac"})
                 if re.fullmatch(r"\s*clearall\s*", cmd, re.I):
                     escena.soltar()
                 else:
                     ma.enviar(cmd)
                 return self._resp(200, {"ok": True})
-            if self.path in ("/api/poner", "/api/soltar", "/api/efecto", "/api/parar", "/api/look", "/api/bpm"):
+            if self.path in ("/api/poner", "/api/soltar", "/api/efecto", "/api/parar", "/api/look", "/api/bpm", "/api/auto"):
                 if self.path == "/api/poner":
                     escena.poner(d.get("grupos"), d.get("attr"), d.get("val"))
                 elif self.path == "/api/soltar":
@@ -1073,7 +1231,9 @@ class Web(BaseHTTPRequestHandler):
                 elif self.path == "/api/parar":
                     escena.parar(d.get("id"))
                 elif self.path == "/api/look":
-                    escena.aplicar(d)
+                    escena.aplicar(d, d.get("suave"))
+                elif self.path == "/api/auto":
+                    escena.automatico(d)
                 else:
                     escena.tempo(d.get("bpm"), bool(d.get("ahora")))
                 return self._resp(200, {"escena": escena.resumen()})
@@ -1081,8 +1241,15 @@ class Web(BaseHTTPRequestHandler):
                 ej = str(d.get("ejec", ""))
                 if not re.fullmatch(r"\d{1,4}\.\d{1,4}", ej):
                     return self._resp(400, {"error": "Ejecutor no válido"})
-                (ma.oprimir if d.get("abajo") else ma.soltar)(ej)
+                (ma.oprimir if d.get("abajo") else ma.soltar)(ej, self.headers.get("X-Luces"))
                 return self._resp(200, {"ok": True})
+            if self.path == "/api/copia":
+                nombre = "ADC copia " + time.strftime("%Y-%m-%d %H.%M")
+                ma.enviar('SaveShow "%s"' % nombre)
+                return self._resp(200, {"nombre": nombre})
+            if self.path == "/api/remoto":
+                (remoto.prender if d.get("activo") else remoto.apagar)()
+                return self._resp(200, {"remoto": remoto.resumen()})
             if self.path == "/api/buscar":
                 act.buscar()
                 return self._resp(200, {"mensaje": act.mensaje, "lista": act.lista})
@@ -1098,11 +1265,19 @@ class Web(BaseHTTPRequestHandler):
                     for k in ("grupos", "macros", "presets", "ejecutores", "favoritos", "looks"):
                         if isinstance(d.get(k), list):
                             c[k] = d[k]
+                    if isinstance(d.get("lugar"), str):
+                        c["lugar"] = d["lugar"][:20000]
+                    for k in ("posiciones", "midi"):
+                        if isinstance(d.get(k), dict):
+                            c[k] = d[k]
+                    if d.get("ritmo") in (50, 100, 200):
+                        c["ritmo"] = escena.limite = d["ritmo"]
                     if not ma.demo:
                         guardar_config(c)
                 return self._resp(200, {"ok": True, "config": c})
             if self.path == "/api/leer":
-                return self._resp(200, {"config": conf_actual()})
+                c = conf_actual()
+                return self._resp(200, {"config": {k: v for k, v in c.items() if k not in ("ip", "usuario")} if self.remota else c})
             if self.path == "/api/luces":
                 informe["datos"] = ma.leer_luces()
                 return self._resp(200, {"informe": informe["datos"]})
@@ -1131,6 +1306,39 @@ class Web(BaseHTTPRequestHandler):
             return self._resp(400, {"error": "Dato no válido: %s" % e})
         except OSError as e:
             return self._resp(503, {"error": str(e)})
+
+
+class WebRemota(Web):
+    """Lo mismo, para iPad y celular: solo operar. Nada de conexión, ajustes ni comandos libres."""
+    remota = True
+    PERMITIDO = {"/api/" + x for x in ("leer", "poner", "soltar", "efecto", "parar", "look", "bpm", "auto", "boton", "cmd")}
+    SEGURO = re.compile(r'SpecialMaster "grandmaster"\."grand" At \d{1,3}|Executor \d+\.\d+ At \d{1,3}|(Go|Off) Executor \d+\.\d+|Go Macro \d+')
+
+    def _pase_ok(self):
+        return self.headers.get("X-Luces") in remoto.pases
+
+    def _host_ok(self):
+        # Solo por dirección IP: evita que una página web se haga pasar por este servidor
+        return bool(re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}:\d+", self.headers.get("Host", "")))
+
+    def do_GET(self):
+        if self._host_ok() and self.path == "/":
+            return self._resp(200, HTML.replace("__TOKEN__", "").replace("__REMOTA__", "true").encode(), "text/html; charset=utf-8")
+        return Web.do_GET(self)
+
+    def do_POST(self):
+        if self.path == "/api/entrar":
+            largo = min(1000, int(self.headers.get("Content-Length") or 0))
+            try:
+                pin = json.loads(self.rfile.read(largo) or b"{}").get("pin", "")
+            except (ValueError, AttributeError):
+                pin = ""
+            pase = remoto.entrar(pin) if self._host_ok() else None
+            return self._resp(200, {"pase": pase}) if pase else self._resp(403, {"error": "PIN incorrecto. Tras 5 intentos hay que esperar un minuto."})
+        if self.path not in self.PERMITIDO:
+            self.close_connection = True
+            return self._resp(403, {"error": "Esto solo se puede hacer desde el Mac"})
+        return Web.do_POST(self)
 
 
 HTML = r"""<!DOCTYPE html>
@@ -1189,7 +1397,7 @@ h2{font-size:20px;margin:0;letter-spacing:-.01em}h3{font-size:14px;margin:0;font
 .des .fad{opacity:.4;pointer-events:none}
 details summary{cursor:pointer;font-weight:600;padding:8px 0;margin-bottom:8px}
 /* crear */
-.crear{display:grid;grid-template-columns:minmax(210px,1fr) minmax(330px,1.7fr) minmax(220px,.9fr);gap:16px;align-items:start}
+.crear{display:grid;grid-template-columns:minmax(300px,1.25fr) minmax(320px,1.5fr) minmax(200px,.8fr);gap:16px;align-items:start}
 .caja{background:var(--p);border-radius:16px;padding:16px}
 .caja>.cab{margin-bottom:14px}
 .zn{color:var(--s);font-size:13px;margin:14px 0 6px}
@@ -1239,28 +1447,47 @@ footer .fila{flex-wrap:nowrap}footer label{color:var(--s);white-space:nowrap}
 #negro:hover:not(:disabled){background:#4d2b29}#negro.act,#negro.act:hover:not(:disabled){background:var(--v);border-color:var(--v);color:#15200b;font-weight:700}
 @media(max-width:1120px){.crear{grid-template-columns:minmax(200px,1fr) minmax(320px,1.6fr)}.crear .air{grid-column:1/-1}}
 @media(max-width:900px){body{grid-template-columns:62px minmax(0,1fr)}aside h1,nav span,#est span{display:none}aside{padding:14px 8px}nav button{justify-content:center}.crear{grid-template-columns:1fr}footer{gap:10px}#gml,.bl{display:none}}
-</style></head><body class="des">
+.mapa h4{margin:16px 0 6px;font-size:13px;font-weight:500;color:var(--s)}.mapa h4:first-child{margin-top:0}
+.sala{background:var(--f);border-radius:12px;padding:10px;margin-bottom:8px}.sala .fila{gap:5px;margin-bottom:8px}
+.sala .nz{background:none;padding:2px 4px;min-height:26px;font-weight:600;margin-right:auto}
+.plano{position:relative}
+.foco{position:absolute;width:36px;height:36px;min-height:0;padding:0;margin:-18px 0 0 -18px;border:2px solid #55505c;border-radius:50%;background:#111;overflow:hidden;font:600 11px var(--mono);color:#fff;touch-action:manipulation}
+.foco i{position:absolute;inset:0;opacity:0}.foco span{position:relative;text-shadow:0 0 3px #000,0 0 3px #000,0 0 2px #000}
+.foco.q{border-radius:6px}.foco.b{border-radius:6px;width:46px;height:24px;margin:-12px 0 0 -23px}.foco.v{border-radius:6px;width:70px;height:30px;margin:-15px 0 0 -35px;font-family:inherit}.foco.l{border-radius:10px 10px 50% 50%}
+.foco[aria-pressed=true]{border-color:var(--m);box-shadow:0 0 0 2px var(--m)}
+.mueve .foco{cursor:grab;touch-action:none;border-style:dashed}
+#alerta{display:none;background:#5a2320;border:1px solid var(--r);border-radius:12px;padding:10px 16px;margin-bottom:16px;align-items:center;gap:14px}#alerta.ver{display:flex}#alerta b{flex:1}
+#seguro{min-width:44px;padding:8px}#seguro svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;display:block;margin:auto}
+#gm.cerrado{cursor:not-allowed}#gm.cerrado div{background:#6d5580}
+.mom{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;align-items:center}.mom button[aria-pressed=true]{background:var(--m);color:#1d1126;font-weight:600}.mom select{min-height:32px;padding:4px 8px}.mom label{color:var(--s);margin-left:auto}.mom label+label{margin-left:0}
+textarea{width:100%;min-height:170px;background:var(--f);color:var(--t);border:1px solid var(--l);border-radius:10px;padding:10px 12px;font:13px/1.5 var(--mono);resize:vertical}
+.pin{font:700 30px var(--mono);letter-spacing:.14em;color:var(--v)}
+#entra{position:fixed;inset:0;background:var(--f);z-index:20;display:none;place-items:center}#entra.ver{display:grid}#entra form{display:grid;gap:14px;width:min(320px,86vw);text-align:center}#entra input{font:600 28px var(--mono);text-align:center;letter-spacing:.2em}
+.rem .solo{display:none!important}
+@media(max-width:640px){body{grid-template:auto minmax(0,1fr) auto/1fr}aside{flex-direction:row;align-items:center;border-right:0;border-bottom:1px solid var(--l);padding:6px 10px}nav{display:flex}nav button span{display:inline!important}#est{margin:0 0 0 auto;padding:4px}main{padding:14px}footer{flex-wrap:wrap}#gmc{order:-1;flex-basis:100%}footer>.fila:first-child{flex-basis:100%}#tap{flex:1}#soltar2,#negro{flex:1;min-width:0;min-height:48px;padding:6px}#bpm{width:58px}#aviso{bottom:150px;width:90vw;max-width:none}.caja{padding:12px}}
+</style></head><body class="des"><div id="entra"><form id="fpin"><h1 style="font:700 22px var(--mono);margin:0">ADC<span style="color:var(--m)">-DMX</span></h1><label for="pin">Escribe el PIN que muestra la app del Mac, en Ajustes</label><input id="pin" inputmode="numeric" maxlength="6" autocomplete="off"><button class="pri">Entrar</button><p id="pinmsg" role="alert" style="margin:0;color:var(--r)"></p></form></div>
 <aside><h1>ADC<b>-DMX</b></h1><nav>
 <button data-s="vivo" aria-label="En vivo"><svg viewBox="0 0 24 24"><path d="M7 5l11 7-11 7z"/></svg><span>En vivo</span></button>
 <button data-s="crear" aria-label="Crear"><svg viewBox="0 0 24 24"><path d="M3 12c3-9 6-9 9 0s6 9 9 0"/></svg><span>Crear</span></button>
-<button data-s="luces" aria-label="Luces"><svg viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M8 14a6 6 0 1 1 8 0c-.7.7-1 1.300-1 2H9c0-.7-.3-1.300-1-2z"/></svg><span>Luces</span></button>
-<button data-s="consola" aria-label="Comandos"><svg viewBox="0 0 24 24"><path d="M5 7l5 5-5 5M13 17h6"/></svg><span>Comandos</span></button>
-<button data-s="ajustes" aria-label="Ajustes"><svg viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg><span>Ajustes</span></button>
+<button class="solo" data-s="luces" aria-label="Luces"><svg viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M8 14a6 6 0 1 1 8 0c-.7.7-1 1.300-1 2H9c0-.7-.3-1.300-1-2z"/></svg><span>Luces</span></button>
+<button class="solo" data-s="consola" aria-label="Comandos"><svg viewBox="0 0 24 24"><path d="M5 7l5 5-5 5M13 17h6"/></svg><span>Comandos</span></button>
+<button class="solo" data-s="ajustes" aria-label="Ajustes"><svg viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg><span>Ajustes</span></button>
 </nav><button id="nueva" class="pri" style="display:none;margin-top:14px"></button><div id="est" role="status"><i></i><span>Sin conexión</span></div></aside>
 <main>
+<div id="alerta" role="alert"><b>Grand Master en 0: el lugar está a oscuras.</b><button id="subir" class="pri">Subir a 100</button></div>
 <section id="vivo">
- <div class="zona"><div class="cab"><h2>Looks</h2><div class="der"><button id="edl" class="lim chi">Editar</button></div></div><div id="looks" class="rej"></div></div>
+ <div class="zona"><div class="cab"><h2>Looks</h2><div class="der"><button id="edl" class="lim chi solo">Editar</button><button id="masl" class="lim chi solo">Agregar looks de ejemplo</button></div></div><div id="moms" class="mom"></div><div id="looks" class="rej"></div></div>
  <div class="zona"><div class="cab"><h2>Botones</h2></div><div id="favs" class="rej"></div></div>
  <div class="zona"><div class="cab"><h2>Ejecutores</h2></div><div id="execs" class="execs"></div><p class="nota" style="margin:8px 0 0">«—» es un fader que aún no has movido desde aquí: al tocarlo salta a donde hagas clic.</p></div>
  <details><summary>Macros del show</summary><div id="macros" class="rej"></div></details>
 </section>
 <section id="crear"><div class="crear">
- <div class="caja"><div class="cab"><h3 id="seltxt">1. Elige luces</h3><div class="der"><button id="quitar" class="lim chi">Ninguna</button></div></div><div id="grupos"></div></div>
+ <div class="caja"><div class="cab"><h3 id="seltxt">1. Elige luces</h3><div class="der"><button id="quitar" class="lim chi">Ninguna</button></div></div><div class="tabs" id="vistas" style="margin:0 0 14px"></div><div id="mapa" class="mapa"></div><div id="grupos"></div></div>
  <div class="caja"><h3 style="margin-bottom:12px">2. Dales luz, color o un efecto</h3>
   <div class="fila"><div id="dim" class="fad h"></div><button data-dim="0">0</button><button data-dim="50">50</button><button data-dim="100">Full</button></div>
   <div class="tabs" id="tabs" role="tablist"></div><div id="panel"></div></div>
  <div class="caja air"><div class="cab"><h3>3. Al aire</h3></div><div id="aire"></div>
-  <form id="fl" style="margin-top:16px"><label class="c">Guardar esto como look<input id="nl" placeholder="Ej.: Infierno rojo" maxlength="40" autocomplete="off"></label><button class="pri" style="width:100%">Guardar look</button></form></div>
+  <form id="fl" class="solo" style="margin-top:16px"><label class="c">Guardar esto como look<input id="nl" placeholder="Ej.: Infierno rojo" maxlength="40" autocomplete="off"></label><label class="c" style="margin-bottom:12px;display:grid;gap:5px;color:var(--s)">Momento de la noche<select id="ml"></select></label><button class="pri" style="width:100%">Guardar look</button></form></div>
 </div></section>
 <section id="luces"><div class="cab"><h2>Luces del show</h2><div class="der"><button id="lword" style="display:none">Guardar informe en Word</button><button id="lleer" class="pri">Leer luces</button></div></div>
  <p class="nota" id="lmsg">Lee de la consola cada luz con su universo y dirección DMX. No cambia nada del show.</p><div id="lres"></div></section>
@@ -1277,20 +1504,26 @@ footer .fila{flex-wrap:nowrap}footer label{color:var(--s);white-space:nowrap}
  <div class="fila"><label>Página <input id="pag" type="number" min="1" max="999" value="1" style="width:76px"></label><button id="bimp" class="pri">Traer del show</button></div><p id="impres" role="status" class="nota" style="margin:10px 0 0"></p></div>
  <div class="caja"><h3>ADC-DMX <span id="ver" style="font-family:var(--mono);color:var(--v)"></span></h3><p class="nota">Las versiones nuevas se bajan solas y se aplican al volver a abrir la app.</p>
  <div class="fila"><button id="buscar">Buscar actualización</button><span id="actmsg" role="status" class="nota" style="margin:0"></span></div></div></div></div>
+ <div class="aju">
+ <div class="caja"><h3>Zonas y luces del lugar</h3><p class="nota">Una línea por zona. Así Crear muestra el mapa y los efectos van de lámpara en lámpara.</p><textarea id="lugar" spellcheck="false" aria-label="Zonas y luces" placeholder="Piso 1 / Pista: wash 201-206; beam 1-4; laser 401"></textarea><div class="fila" style="margin-top:10px"><button id="glugar" class="pri">Guardar zonas</button><span id="lugarmsg" role="status" class="nota" style="margin:0"></span></div></div>
+ <div><div class="caja" style="margin-bottom:16px"><h3>iPad y celular</h3><p class="nota">Para operar desde otro equipo en la misma red. Se apaga al cerrar la app.</p><div id="rem0"></div></div>
+ <div class="caja" style="margin-bottom:16px"><h3>Copia del show</h3><p class="nota">Guarda el show con la fecha en el nombre. La consola sigue trabajando en esa copia y el archivo anterior queda como estaba.</p><button id="copia">Guardar copia</button></div>
+ <div class="caja"><h3>Rapidez de los efectos</h3><p class="nota">Más rápido se ve más suave, pero exige más a la consola. Si se pone lenta, baja a Normal.</p><div class="seg" id="ritmo"></div></div></div></div>
+ <div class="caja" style="margin-bottom:16px"><h3>Controlador MIDI</h3><p class="nota" id="midimsg"></p><div class="fila" id="midiadd"><select id="mdest" aria-label="Qué controlar"></select><button id="mapr">Asignar control</button></div><div id="mlista" style="margin-top:12px"></div></div>
  <div class="caja"><h3>Botones de En vivo</h3><p class="nota">Para un ejecutor escribe su número, como <code>1.120</code>. También sirve cualquier comando, como <code>Go Macro 1</code>.</p>
  <div id="edfav"></div><div class="fila"><button id="masfav">Agregar botón</button><button id="gfav" class="pri">Guardar botones</button></div></div>
 </section></main>
 <div id="aviso" role="alert"></div>
 <footer><div class="fila"><span id="luzb"></span><input id="bpm" type="number" min="30" max="240" value="120" aria-label="Tempo en BPM"><label class="bl" for="bpm">BPM</label><button id="tap" title="Tecla T">Marcar tempo</button></div>
-<div id="gmc" class="fila"><label id="gml">Grand Master</label><div id="gm" class="fad h"></div></div>
+<div id="gmc" class="fila"><label id="gml">Grand Master</label><div id="gm" class="fad h cerrado"></div><button id="seguro" aria-pressed="false" title="Seguro del Grand Master"></button></div>
 <button id="soltar2" title="Quita todo lo que puso la app y vuelve al show">Soltar todo</button><button id="negro"><i></i><span>Mantén para apagón</span></button></footer>
 <script>
-const TOKEN="__TOKEN__",$=q=>document.querySelector(q),$$=q=>[...document.querySelectorAll(q)];
-const ZONAS=[["Todo",/\btodo|\ball\b/i],["Infierno",/infierno/i],["Purgatorio",/purga/i],["Cielo",/cielo/i],["Paraíso",/para[ií]so/i],["Inframundo",/inframundo/i],["Tierra",/tierra/i],["Cabina DJ",/cabina|\bdj\b/i],["Escaleras",/escalera/i],["Humo y láser",/humo|l[aá]ser|haze|smoke/i]];
+let TOKEN="__TOKEN__";const REM=__REMOTA__,$=q=>document.querySelector(q),$$=q=>[...document.querySelectorAll(q)];
+const ZONAS=[["Todo",/\btodo|\ball\b/i],["Infierno",/infierno/i],["Purgatorio",/purga|royal|absolut/i],["Cielo",/cielo|ni[nñ]os/i],["Paraíso",/para[ií]so/i],["Inframundo",/inframundo/i],["Tierra",/tierra/i],["Cabina DJ",/cabina|\bdj\b/i],["Escaleras",/escalera/i],["Humo y láser",/humo|l[aá]ser|haze|smoke/i]];
 const COL=[[/fern green/i,"#4f9a3d"],[/white|blanco|open/i,"#ffffff"],[/\bred\b|rojo/i,"#f01818"],[/green|verde/i,"#1fc93a"],[/blue|azul/i,"#1f46ff"],[/cyan|cian/i,"#19dcf0"],[/magenta/i,"#f01fd0"],[/yellow|amarillo/i,"#ffe11f"],[/\blav/i,"#b79bff"],[/orange|naranja/i,"#ff8a14"],[/[aá]mbar|amber/i,"#ffb01f"],[/\buv\b/i,"#5a18d6"],[/pink|rosad/i,"#ff7ab8"],[/\bcto\b/i,"#ffc98a"],[/\bctb\b/i,"#bcdcff"],[/maroon/i,"#7d1024"]];
-const EFS=[["respirar","Respirar","Todas suben y bajan juntas"],["ola","Ola","La luz pasa de grupo en grupo, suave"],["recorrido","Recorrido","Prende un grupo a la vez"],["vaiven","Ida y vuelta","Recorre y se devuelve"],["golpe","Golpe","Destello al ritmo que se apaga"],["chispas","Chispas","Un grupo al azar en cada tiempo"],["color","Cambio de color","Todas cambian juntas"],["cruzado","Color cruzado","Cada grupo con un color distinto"],["relevo","Relevo","El color nuevo entra grupo por grupo"]];
+const EFS=[["respirar","Respirar","Todas suben y bajan juntas"],["ola","Ola","La luz pasa de una a otra, suave"],["recorrido","Recorrido","Prende una luz a la vez"],["vaiven","Ida y vuelta","Recorre y se devuelve"],["golpe","Golpe","Destello al ritmo que se apaga"],["chispas","Chispas","Una luz al azar en cada tiempo"],["color","Cambio de color","Todas cambian juntas"],["cruzado","Color cruzado","Cada luz con un color distinto"],["relevo","Relevo","El color nuevo entra luz por luz"]];
 const NEF=Object.fromEntries(EFS.map(e=>[e[0],e[1]])),ESC=["color","cruzado","relevo"],TP={p2:"Posición",p3:"Gobo",p4:"Color",p5:"Beam",ef:"Efecto del show"};
-let C={grupos:[],macros:[],presets:[],ejecutores:[],favoritos:[],looks:[],efectos:[]},E={estado:"desconectado"},S={base:[],efectos:[],bpm:120,pos:0,look:""},sel=new Set(),tab="p4",ult=0,vex={},edl=false,verSN=false;
+let C={grupos:[],macros:[],presets:[],ejecutores:[],favoritos:[],looks:[],efectos:[],lugar:"",posiciones:{},midi:{}},E={estado:"desconectado"},S={base:[],efectos:[],bpm:120,pos:0,look:""},sel=new Set(),tab="p4",ult=0,vex={},edl=false,verSN=false;
 const aj={tiempos:1,min:0,max:100,colores:[]};
 function el(t,p={},...h){const e=document.createElement(t);for(const k in p){if(k.startsWith("on"))e[k]=p[k];else if(k==="style")e.style.cssText=p[k];else if(p[k]!=null)e.setAttribute(k,p[k])}e.append(...h);return e}
 async function api(r,d){let x;try{x=await fetch("/api/"+r,{method:"POST",headers:{"X-Luces":TOKEN,"Content-Type":"application/json"},body:JSON.stringify(d||{})})}catch(e){throw Error("El programa se cerró. Vuelve a abrir la app.")}const j=await x.json();if(!x.ok)throw Error((j.error||"Error").replace(/^Dato no válido: /,"No se pudo: "));if(j.escena)escena(j.escena);return j}
@@ -1302,18 +1535,22 @@ let hold=null;function suelta(){if(!hold)return;const h=hold;hold=null;h.b.class
 ["pointerup","pointercancel","keyup"].forEach(e=>addEventListener(e,suelta,true));addEventListener("blur",suelta);document.addEventListener("visibilitychange",()=>document.hidden&&suelta());
 function aprieta(b,id){if(hold||E.estado!=="conectado")return;hold={b,id};b.classList.add("on");orden("boton",{ejec:id,abajo:true})}
 const cola={};function suave(k,r,d){const q=cola[k]||(cola[k]={});q.p=[r,d];if(q.b)return;q.b=true;(async()=>{while(q.p){const[r,d]=q.p;q.p=null;await orden(r,d);await new Promise(r=>setTimeout(r,50))}q.b=false})()}
-function fader(d,vert,nombre,cb){const b=el("div"),s=el("span");d.replaceChildren(b,s);let v=null;
+function fader(d,vert,nombre,cb,puede=()=>true){const b=el("div"),s=el("span");d.replaceChildren(b,s);let v=null;
  d.tabIndex=0;d.setAttribute("role","slider");d.setAttribute("aria-label",nombre);d.setAttribute("aria-valuemin",0);d.setAttribute("aria-valuemax",100);
  const pinta=x=>{v=x;s.replaceChildren(el("em",{},x==null?"—":x));b.style[vert?"height":"width"]=(x||0)+"%";x==null?d.removeAttribute("aria-valuenow"):d.setAttribute("aria-valuenow",x)};
  const pon=x=>{x=Math.max(0,Math.min(100,Math.round(x)));if(x===v)return;pinta(x);cb(x)};
  const mov=e=>{const r=d.getBoundingClientRect();pon(vert?(r.bottom-e.clientY)/r.height*100:(e.clientX-r.left)/r.width*100)};
- d.onpointerdown=e=>{if(e.button)return;d.setPointerCapture(e.pointerId);mov(e)};
- d.onpointermove=e=>{if(d.hasPointerCapture(e.pointerId))mov(e)};
- d.onkeydown=e=>{if(E.estado!=="conectado"||v==null)return;const p={ArrowUp:1,ArrowRight:1,ArrowDown:-1,ArrowLeft:-1,PageUp:10,PageDown:-10}[e.key];if(p){e.preventDefault();pon(v+p)}};
+ d.onpointerdown=e=>{if(e.button||!puede())return;d.setPointerCapture(e.pointerId);mov(e)};
+ d.onpointermove=e=>{if(!d.hasPointerCapture(e.pointerId))return;if(!e.buttons)return d.releasePointerCapture(e.pointerId);mov(e)};
+ d.onkeydown=e=>{if(E.estado!=="conectado"||v==null)return;const p={ArrowUp:1,ArrowRight:1,ArrowDown:-1,ArrowLeft:-1,PageUp:10,PageDown:-10}[e.key];if(p){e.preventDefault();if(puede())pon(v+p)}};
  pinta(null);return{pinta,get v(){return v}}}
 /* grand master y apagón */
 const GMC=x=>({cmd:'SpecialMaster "grandmaster"."grand" At '+x});let negro=false,antes=100;
-const gm=fader($("#gm"),false,"Grand Master",x=>{if(negro)finNegro();suave("gm","cmd",GMC(x))});
+const CAND='<svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0',ABRE=CAND.replace("0 0 1 8 0","0 0 1 7.500-2");
+let gmLibre=false,gmT;function seguro(ab){gmLibre=ab;clearTimeout(gmT);if(ab)gmT=setTimeout(()=>seguro(false),10000);$("#gm").classList.toggle("cerrado",!ab);const b=$("#seguro");b.setAttribute("aria-pressed",ab);b.setAttribute("aria-label",ab?"Poner seguro al Grand Master":"Quitar seguro al Grand Master");b.innerHTML=(ab?ABRE:CAND)+(ab?'"/></svg>':'v3"/></svg>');b.style.color=ab?"var(--v)":""}
+const alerta=()=>$("#alerta").classList.toggle("ver",gm.v===0&&!negro&&E.estado==="conectado");
+const gm=fader($("#gm"),false,"Grand Master",x=>{if(negro)finNegro();seguro(true);suave("gm","cmd",GMC(x));alerta()},()=>gmLibre||(aviso("El Grand Master tiene seguro. Toca el candado para moverlo; se cierra solo a los 10 segundos.",true),false));
+seguro(false);$("#seguro").onclick=()=>seguro(!gmLibre);$("#subir").onclick=()=>{gm.pinta(100);suave("gm","cmd",GMC(100));alerta()};
 function finNegro(){negro=false;$("#negro").classList.remove("act");$("#negro span").textContent="Mantén para apagón"}
 function ponNegro(){antes=gm.v||100;negro=true;gm.pinta(0);suave("gm","cmd",GMC(0));$("#negro").classList.add("act");$("#negro span").textContent="Volver a "+antes+" %"}
 let nt,recien=false;const ng=$("#negro");
@@ -1321,11 +1558,11 @@ function ini(){if(E.estado!=="conectado"||negro||nt)return;ng.classList.add("car
 function can(){clearTimeout(nt);nt=null;ng.classList.remove("carga")}
 ng.onpointerdown=()=>{recien=false;ini()};ng.onpointerup=ng.onpointerleave=ng.onpointercancel=can;
 ng.onkeydown=e=>{if(e.repeat)return e.preventDefault();if(e.key===" "||e.key==="Enter"){recien=false;ini()}};ng.onkeyup=can;
-ng.onclick=()=>{if(recien){recien=false;return}if(negro){gm.pinta(antes);suave("gm","cmd",GMC(antes));finNegro()}};
+ng.onclick=()=>{if(recien){recien=false;return}if(negro){gm.pinta(antes);suave("gm","cmd",GMC(antes));finNegro();alerta()}};
 /* color */
 const colorDe=nom=>{const c=COL.map(x=>[nom.search(x[0]),x[1]]).filter(x=>x[0]>=0).sort((a,b)=>a[0]-b[0]);if(/fern green/i.test(nom))c.length=1;return c.slice(0,2).map(x=>x[1])};
 const fondo=c=>c.length>1?`linear-gradient(90deg,${c[0]} 50%,${c[1]} 50%)`:c[0];
-const preset=(t,n)=>C.presets.find(p=>p.tipo===t&&p.n===n),cssP=n=>{const p=preset("4",n);return p&&colorDe(p.nombre)[0]||"#8a8590"},nomG=n=>(C.grupos.find(g=>g.n===n)||{nombre:"Grupo "+n}).nombre;
+const preset=(t,n)=>C.presets.find(p=>p.tipo===t&&p.n===n),cssP=n=>{const p=preset("4",n);return p&&colorDe(p.nombre)[0]||"#8a8590"},nomG=n=>n<0?(LAMP[-n]?(LAMP[-n].nombre||LAMP[-n].tipo+" "+-n)+" · "+LAMP[-n].zona:"Luz "+-n):(C.grupos.find(g=>g.n===n)||{nombre:"Grupo "+n}).nombre;
 const sinNombre=p=>/^(position|gobo|color|beam)\s+\d+\.\d+$/i.test(p.nombre);
 /* mismas fórmulas que el motor */
 function ciclo(e,b){let t=e.tiempos;if(e.tipo==="golpe"||e.tipo==="respirar")while(t*60/b<.34)t*=2;return t}
@@ -1336,21 +1573,42 @@ function valores(e,n,pos,bpm){const f=pos/ciclo(e,bpm),p=Math.floor(f),t=e.tipo,
  return k.map(x=>e.min+(e.max-e.min)*x)}
 /* escena que llega del motor */
 let firma="",tS=performance.now();const pos=()=>S.pos+(performance.now()-tS)/60000*S.bpm;
-function escena(x){S=x;tS=performance.now();const f=JSON.stringify([x.base,x.efectos,x.look]);if(document.activeElement!==$("#bpm"))$("#bpm").value=Math.round(x.bpm);if(f!==firma){firma=f;pAire();pPanel();pLooks();sincDim()}}
+function escena(x){S=x;tS=performance.now();const f=JSON.stringify([x.base,x.efectos,x.look,!!x.auto]);if(document.activeElement!==$("#bpm"))$("#bpm").value=Math.round(x.bpm);if(f!==firma){firma=f;pAire();pPanel();pLooks();sincDim();estados()}}
 const suyo=(g,a)=>{const b=S.base.find(x=>x[0]===g&&x[1]===a);return b&&b[2]};
 function sincDim(){if(cola.dim&&cola.dim.b)return;const v=[...sel].map(g=>suyo(g,"dim"));dim.pinta(v.length&&v.every(x=>x===v[0])&&v[0]!=null?v[0]:null)}
+/* lugar: "Piso / Zona: tipo 1-4, 7=Nombre; otro 10" */
+let LUG=[],LAMP={};
+function leeLugar(t){const Z=[],M={},mal=[];t.split("\n").forEach((ln,i)=>{if(!ln.trim())return;const m=ln.match(/^\s*(?:([^/:]+)\/)?([^:]+):(.+)$/);if(!m)return mal.push(i+1);const z={piso:(m[1]||"").trim(),nombre:m[2].trim(),tipos:[]};
+  m[3].split(";").forEach(p=>{if(!p.trim())return;const q=p.trim().match(/^([^\d]+?)\s+(\d.*)$/);if(!q)return mal.push(i+1);const ids=[];q[2].split(",").forEach(x=>{const a=x.trim().match(/^(\d+)(?:\s*-\s*(\d+)|=(.+))?$/);if(!a||a[2]&&(+a[2]<+a[1]||a[2]-a[1]>200))return mal.push(i+1);for(let n=+a[1];n<=+(a[2]||a[1]);n++){if(M[n]){mal.push(i+1);continue}M[n]={zona:z.nombre,tipo:q[1].trim(),nombre:a[3]&&a[3].trim()};ids.push(n)}});if(ids.length)z.tipos.push({tipo:q[1].trim(),ids})});if(z.tipos.length)Z.push(z)});return{Z,M,mal:[...new Set(mal)]}}
+const idsZ=(z,f=()=>true)=>z.tipos.filter(t=>f(t.tipo)).flatMap(t=>t.ids.map(n=>-n)),NOLUZ=/l[aá]ser|video|humo|resolume/i;
+const esLaser=g=>g<0?!!LAMP[-g]&&/l[aá]ser/i.test(LAMP[-g].tipo):/l[aá]ser/i.test(nomG(g));
+let laserT=-1e9;function okLaser(gs){if(!gs.some(esLaser)||performance.now()-laserT<30000)return true;if(!confirm("Vas a prender un láser.\n\n¿No hay nadie en su recorrido?"))return false;laserT=performance.now();return true}
+const okNombre=n=>!/l[aá]ser/i.test(n)||okLaserN();function okLaserN(){if(performance.now()-laserT<30000)return true;if(!confirm("Vas a prender un láser.\n\n¿No hay nadie en su recorrido?"))return false;laserT=performance.now();return true}
+const lookLaser=l=>l.base.some(([g,a,v])=>a==="dim"&&v>0&&esLaser(g))||l.efectos.some(e=>!ESC.includes(e.tipo)&&e.max>0&&e.grupos.some(esLaser));
+function nombres(gs){const k={};gs.forEach(g=>{const n=g<0&&LAMP[-g]?LAMP[-g].tipo+" "+LAMP[-g].zona:nomG(g);k[n]=(k[n]||0)+1});return Object.entries(k).map(([n,c])=>c>1?n+" ×"+c:n).join(", ")}
+/* mapa */
+let vista="mapa",moviendo=false;
+function pVistas(){const hay=LUG.length>0;if(!hay)vista="grupos";$("#vistas").style.display=hay?"":"none";$("#vistas").replaceChildren(...[["mapa","Mapa"],["grupos","Grupos del show"]].map(([k,n])=>el("button",{"aria-selected":vista===k,onclick:()=>{vista=k;sel.clear();pGrupos();pPanel()}},n)));$("#mapa").style.display=vista==="mapa"?"":"none";$("#grupos").style.display=vista==="grupos"?"":"none"}
+function alterna(ids){const t=ids.every(n=>sel.has(n));ids.forEach(n=>t?sel.delete(n):sel.add(n));$$(".foco").forEach(b=>b.setAttribute("aria-pressed",sel.has(+b.dataset.n)));cambioSel()}
+function pMapa(){const M=$("#mapa");M.replaceChildren();M.classList.toggle("mueve",moviendo);let piso=null;LUG.forEach(z=>{if(z.piso!==piso){piso=z.piso;if(piso)M.append(el("h4",{},piso))}
+  const filas=[];z.tipos.forEach(t=>{const por=/video/i.test(t.tipo)?3:/barra/i.test(t.tipo)?5:7;for(let i=0;i<t.ids.length;i+=por)filas.push([t,t.ids.slice(i,i+por),por])});
+  const pl=el("div",{class:"plano",style:"height:"+(filas.length*44+6)+"px"});filas.forEach(([t,ids],f)=>ids.forEach((n,i)=>{const p=(C.posiciones||{})[n]||[(i+.5)/ids.length*100,(f+.5)/filas.length*100],luz=el("i"),cl=/atomic|strike|strobe/i.test(t.tipo)?" q":/barra/i.test(t.tipo)?" b":/video/i.test(t.tipo)?" v":/l[aá]ser/i.test(t.tipo)?" l":"";luces.set(-n,luz);
+   const b=el("button",{class:"foco"+cl,"data-n":-n,title:nomG(-n),"aria-label":nomG(-n),"aria-pressed":sel.has(-n),style:`left:${p[0]}%;top:${p[1]}%`},luz,el("span",{},LAMP[n].nombre||n));
+   b.onclick=()=>{if(!moviendo)alterna([-n])};b.onpointerdown=e=>{if(moviendo)b.setPointerCapture(e.pointerId)};b.onpointermove=e=>{if(!moviendo||!b.hasPointerCapture(e.pointerId))return;const r=pl.getBoundingClientRect(),q=[Math.max(4,Math.min(96,(e.clientX-r.left)/r.width*100)),Math.max(8,Math.min(92,(e.clientY-r.top)/r.height*100))].map(x=>Math.round(x*10)/10);b.style.left=q[0]+"%";b.style.top=q[1]+"%";(C.posiciones=C.posiciones||{})[n]=q};pl.append(b)}));
+  M.append(el("div",{class:"sala"},el("div",{class:"fila"},el("button",{class:"nz",title:"Elegir toda la zona, sin láser ni video",onclick:()=>alterna(idsZ(z,t=>!NOLUZ.test(t)).length?idsZ(z,t=>!NOLUZ.test(t)):idsZ(z))},z.nombre),...z.tipos.map(t=>el("button",{class:"chi",onclick:()=>alterna(t.ids.map(n=>-n))},t.ids.length+" "+t.tipo))),pl))});
+ if(LUG.length)M.append(el("button",{class:"lim chi solo",onclick:()=>{if(moviendo)guarda({posiciones:C.posiciones||{}},"Posiciones guardadas.");moviendo=!moviendo;pMapa()}},moviendo?"Guardar posiciones":"Mover luces como están en el sitio"))}
 /* 1. luces */
 const luces=new Map();
-function pGrupos(){const c=$("#grupos");c.replaceChildren();luces.clear();if(!C.grupos.length)c.append(el("p",{class:"nota"},"Aún no hay grupos. Conéctate y usa Ajustes → Traer del show."));
+function pGrupos(){const c=$("#grupos");c.replaceChildren();luces.clear();pVistas();if(vista==="mapa"){pMapa();return cambioSel(true)}if(!C.grupos.length)c.append(el("p",{class:"nota"},"Aún no hay grupos. Conéctate y usa Ajustes → Traer del show."));
  const z=ZONAS.map(x=>[x[0],[]]);z.push(["Otras",[]]);C.grupos.forEach(g=>{const i=ZONAS.findIndex(x=>x[1].test(g.nombre));z[i<0?z.length-1:i][1].push(g)});
  z.filter(x=>x[1].length).forEach(([n,gs])=>{const r=el("div",{class:"grs"});gs.forEach(g=>{const b=el("b");luces.set(g.n,b);const corto=g.nombre.replace(ZONAS.find(x=>x[0]===n)?.[1]||/$^/,"").trim();
   r.append(el("button",{class:"gr","aria-pressed":sel.has(g.n),"aria-label":g.nombre,title:g.nombre,onclick:e=>{sel.has(g.n)?sel.delete(g.n):sel.add(g.n);e.currentTarget.setAttribute("aria-pressed",sel.has(g.n));cambioSel()}},n==="Todo"||corto.length<2?g.nombre:corto,el("i",{},b)))});
   c.append(el("button",{class:"zn",style:"background:none;padding:0;min-height:0",title:"Elegir toda la zona",onclick:()=>{const t=gs.every(g=>sel.has(g.n));gs.forEach(g=>t?sel.delete(g.n):sel.add(g.n));pGrupos();cambioSel()}},n),r)});cambioSel(true)}
-function cambioSel(q){$("#seltxt").textContent=sel.size?(sel.size===1?nomG([...sel][0]):sel.size+" grupos elegidos"):"1. Elige luces";sincDim();if(!q)pPanel()}
-const G=()=>{const o=C.grupos.map(g=>g.n).filter(n=>sel.has(n));if(!o.length)aviso("Primero elige las luces, a la izquierda.",true);return o.length?o:null};
+function cambioSel(q){$("#seltxt").textContent=sel.size?(sel.size===1?nomG([...sel][0]):nombres([...sel])):"1. Elige luces";sincDim();if(!q)pPanel()}
+const G=()=>{const o=[...C.grupos.map(g=>g.n),...LUG.flatMap(z=>idsZ(z))].filter(n=>sel.has(n));if(!o.length)aviso("Primero elige las luces, a la izquierda.",true);return o.length?o:null};
 $("#quitar").onclick=()=>{sel.clear();pGrupos();pPanel()};
-const dim=fader($("#dim"),false,"Intensidad",x=>{const g=G();if(!g)return dim.pinta(null);suave("dim","poner",{grupos:g,attr:"dim",val:x})});
-$$("[data-dim]").forEach(b=>b.onclick=()=>{const g=G();if(g)orden("poner",{grupos:g,attr:"dim",val:+b.dataset.dim}).then(sincDim)});
+const dim=fader($("#dim"),false,"Intensidad",x=>{const g=G();if(!g||x>0&&!okLaser(g))return dim.pinta(null);suave("dim","poner",{grupos:g,attr:"dim",val:x})});
+$$("[data-dim]").forEach(b=>b.onclick=()=>{const g=G();if(g&&(b.dataset.dim==="0"||okLaser(g)))orden("poner",{grupos:g,attr:"dim",val:+b.dataset.dim}).then(sincDim)});
 /* 2. panel */
 const TABS=[["p4","Color"],["fx","Efectos"],["p2","Posición"],["p3","Gobo"],["p5","Beam"]];
 const mismos=(a,b)=>a.length===b.length&&a.every(x=>b.includes(x)),corre1=t=>S.efectos.find(e=>e.tipo===t&&mismos(e.grupos,[...sel]));
@@ -1363,7 +1621,7 @@ function coloresIni(){const ids=new Set(coloresP().map(p=>p.n));aj.colores=aj.co
 const DEMO={colores:[1,2,3]},CDEMO={1:"#c17fed",2:"#ace775",3:"#f4f2f6"};let prev=[];
 function vivos(){const g=[...sel],mios=S.efectos.filter(e=>mismos(e.grupos,g));mios.forEach(e=>suave("aj"+e.id,"efecto",{...e,tiempos:aj.tiempos,min:aj.min,max:aj.max,colores:ESC.includes(e.tipo)?aj.colores:[]}))}
 function pEfectos(P){prev=[];coloresIni();const act=S.efectos.find(e=>sel.size&&mismos(e.grupos,[...sel]));if(act&&act.id!==pEfectos.u){aj.tiempos=act.tiempos;aj.min=act.min;aj.max=act.max;if(act.colores.length)aj.colores=[...act.colores]}pEfectos.u=act&&act.id;
- const tarjeta=([t,n,d])=>{const pv=el("div",{class:"pv"},...[0,1,2,3,4].map(()=>el("i")));prev.push([t,[...pv.children]]);const on=corre1(t);return el("button",{class:"efc","aria-pressed":!!on,onclick:()=>{const g=G();if(!g)return;if(on)return orden("parar",{id:on.id});const de=ESC.includes(t);if(de&&aj.colores.length<2)return aviso("Elige al menos dos colores abajo.",true);if(["ola","recorrido","vaiven","chispas","cruzado","relevo"].includes(t)&&g.length<2)return aviso("«"+n+"» se mueve entre grupos: elige dos o más.",true);orden("efecto",{tipo:t,grupos:g,tiempos:aj.tiempos,min:aj.min,max:aj.max,colores:de?aj.colores:[]})}},pv,n,el("small",{},on?"Corriendo. Toca para parar":d))};
+ const tarjeta=([t,n,d])=>{const pv=el("div",{class:"pv"},...[0,1,2,3,4].map(()=>el("i")));prev.push([t,[...pv.children]]);const on=corre1(t);return el("button",{class:"efc","aria-pressed":!!on,onclick:()=>{const g=G();if(!g)return;if(on)return orden("parar",{id:on.id});if(!okLaser(g))return;const de=ESC.includes(t);if(de&&aj.colores.length<2)return aviso("Elige al menos dos colores abajo.",true);if(["ola","recorrido","vaiven","chispas","cruzado","relevo"].includes(t)&&g.length<2)return aviso("«"+n+"» se mueve entre luces: elige dos o más.",true);orden("efecto",{tipo:t,grupos:g,tiempos:aj.tiempos,min:aj.min,max:aj.max,colores:de?aj.colores:[]})}},pv,n,el("small",{},on?"Corriendo. Toca para parar":d))};
  const rng=(k,n)=>{const d=el("div",{class:"fad h",style:"height:32px"}),f=fader(d,false,n,x=>{aj[k]=x;vivos()});f.pinta(aj[k]);return d};
  P.replaceChildren(el("div",{class:"efs"},...EFS.map(tarjeta)),
   el("div",{class:"aj"},el("span",{},"Dura"),el("div",{class:"seg",role:"group","aria-label":"Tiempos por paso"},...[[.5,"½"],[1,"1"],[2,"2"],[4,"4"],[8,"8"]].map(([v,n])=>el("button",{"aria-pressed":aj.tiempos===v,"aria-label":n+" tiempos",onclick:()=>{aj.tiempos=v;vivos();pPanel()}},n))),
@@ -1372,37 +1630,51 @@ function pEfectos(P){prev=[];coloresIni();const act=S.efectos.find(e=>sel.size&&
  if(C.efectos.length)P.append(el("h3",{style:"margin:22px 0 4px"},"Efectos guardados en el show"),el("p",{class:"nota"},"Los mueve la propia consola. Para quitarlos, suelta las luces en Al aire."),el("div",{class:"pre"},...C.efectos.map(f=>el("button",{"aria-pressed":!!(sel.size&&[...sel].every(g=>suyo(g,"ef")===f.n)),onclick:()=>{const g=G();if(g)orden("poner",{grupos:g,attr:"ef",val:f.n})}},f.nombre))))}
 /* 3. al aire */
 function pAire(){const A=$("#aire"),por={};S.base.forEach(([g,a,v])=>(por[g]=por[g]||[]).push([a,v]));const it=[];
- S.efectos.forEach(e=>it.push(el("div",{class:"it"},el("b",{class:"ef"},NEF[e.tipo]),el("small",{},e.grupos.map(nomG).join(", ")),el("button",{class:"chi","aria-label":"Parar "+NEF[e.tipo],onclick:()=>orden("parar",{id:e.id})},"Parar"))));
- Object.entries(por).forEach(([g,vs])=>it.push(el("div",{class:"it"},el("b",{},nomG(+g)),el("small",{},vs.map(([a,v])=>a==="dim"?v+" %":a==="ef"?(C.efectos.find(f=>f.n===v)||{nombre:"Efecto "+v}).nombre:(preset(a[1],v)||{nombre:TP[a]+" "+v}).nombre).join(", ")),el("button",{class:"chi lim","aria-label":"Soltar "+nomG(+g),onclick:()=>orden("soltar",{grupos:[+g]})},"Soltar"))));
- A.replaceChildren(...(it.length?it:[el("p",{class:"nota",style:"margin:0"},"Nada por ahora. Manda el show de la consola.")]));$("#soltar2").classList.toggle("hay",!!it.length);$("#fl").style.display=it.length?"":"none"}
+ S.efectos.forEach(e=>it.push(el("div",{class:"it"},el("b",{class:"ef"},NEF[e.tipo]),el("small",{},nombres(e.grupos)),el("button",{class:"chi","aria-label":"Parar "+NEF[e.tipo],onclick:()=>orden("parar",{id:e.id})},"Parar"))));
+ const J={};Object.entries(por).forEach(([g,vs])=>{g=+g;const k=(g<0&&LAMP[-g]?LAMP[-g].zona+LAMP[-g].tipo:g)+JSON.stringify(vs);(J[k]=J[k]||{gs:[],vs}).gs.push(g)});
+ Object.values(J).forEach(({gs,vs})=>it.push(el("div",{class:"it"},el("b",{},nombres(gs)),el("small",{},vs.map(([a,v])=>a==="dim"?v+" %":a==="ef"?(C.efectos.find(f=>f.n===v)||{nombre:"Efecto "+v}).nombre:(preset(a[1],v)||{nombre:TP[a]+" "+v}).nombre).join(", ")),el("button",{class:"chi lim","aria-label":"Soltar "+nombres(gs),onclick:()=>orden("soltar",{grupos:gs})},"Soltar"))));
+ A.replaceChildren(...(it.length?it:[el("p",{class:"nota",style:"margin:0"},"Nada por ahora. Manda el show de la consola.")]));$("#soltar2").classList.toggle("hay",!!it.length);$("#fl").style.display=it.length?"":"none";$("#soltar2").textContent=S.auto?"Parar y soltar":"Soltar todo"}
 $("#soltar2").onclick=()=>orden("soltar",{});
 /* looks */
+const MOM=["Cena","Previa","Fiesta","Show en vivo","Cumpleaños","Cierre"];$("#ml").append(el("option",{value:""},"Sin momento"),...MOM.map(m=>el("option",{},m)));
+let mom="";const PREF={suave:"2",comp:"8"};try{Object.assign(PREF,JSON.parse(localStorage.adcpref||"{}"))}catch(e){}const pref=(k,v)=>{PREF[k]=v;try{localStorage.adcpref=JSON.stringify(PREF)}catch(e){}};
+const lanza=l=>okLook(l)&&orden("look",{...l,suave:+PREF.suave}),okLook=l=>!lookLaser(l)||okLaserN();
+function pMoms(){const hay=MOM.filter(m=>C.looks.some(l=>l.momento===m)),D=$("#moms");if(mom&&!hay.includes(mom))mom="";D.style.display=C.looks.length?"":"none";const opc=(k,xs,n)=>{const q=el("select",{"aria-label":n,onchange:()=>pref(k,q.value)},...xs.map(([v,t])=>el("option",{value:v},t)));q.value=PREF[k];return q};
+ const A=S.auto;D.replaceChildren(...(hay.length?["",...hay].map(m=>el("button",{class:"chi","aria-pressed":mom===m,onclick:()=>{mom=m;pLooks();estados()}},m||"Todos")):[]),el("label",{},"Cambio ",opc("suave",[["0","de golpe"],["1","en 1 s"],["2","en 2 s"],["4","en 4 s"],["8","en 8 s"]],"Duración del cambio")),el("label",{},"cada ",opc("comp",[["4","4 compases"],["8","8 compases"],["16","16 compases"],["32","32 compases"]],"Compases por look")),
+  el("button",{class:"chi"+(A?"":" pri"),onclick:()=>{if(A)return orden("auto",{});const L=C.looks.filter(l=>(!mom||l.momento===mom)&&!lookLaser(l));if(L.length<2)return aviso("El automático necesita al menos dos looks sin láser.",true);orden("auto",{looks:L,compases:+PREF.comp,suave:+PREF.suave,momento:mom||"Todos"})}},A?"Parar automático: "+A.momento:"Automático"))}
 const guarda=async(d,m)=>{try{C=(await api("config",d)).config;pLooks();if(m)aviso(m,true);return true}catch(e){aviso(e.message)}};
-$("#fl").onsubmit=async e=>{e.preventDefault();const n=$("#nl").value.trim();if(!n)return aviso("Ponle un nombre al look.",true);const l={id:Date.now().toString(36),nombre:n,base:S.base,efectos:S.efectos.map(({id,...x})=>x),bpm:S.bpm};if(await guarda({looks:[...C.looks,l]},"Look «"+n+"» guardado en En vivo.")){$("#nl").value=""}};
+$("#fl").onsubmit=async e=>{e.preventDefault();const n=$("#nl").value.trim();if(!n)return aviso("Ponle un nombre al look.",true);const l={id:Date.now().toString(36),nombre:n,base:S.base,efectos:S.efectos.map(({id,...x})=>x),bpm:S.bpm,momento:$("#ml").value};if(await guarda({looks:[...C.looks,l]},"Look «"+n+"» guardado en En vivo.")){$("#nl").value=""}};
 function tira(l){const c=[];l.efectos.forEach(e=>e.colores.forEach(n=>c.push(cssP(n))));l.base.forEach(([g,a,v])=>a==="p4"&&c.push(cssP(v)));const u=[...new Set(c)].slice(0,6);return el("div",{class:"tira"},...(u.length?u:["#f4f2f6"]).map(x=>el("i",{style:"background:"+x})))}
-function pLooks(){const L=$("#looks");$("#edl").style.display=C.looks.length?"":"none";$("#edl").textContent=edl?"Listo":"Editar";
+function pLooks(){pMoms();$("#masl").style.display=C.looks.length&&!edl?"":"none";const L=$("#looks");$("#edl").style.display=C.looks.length?"":"none";$("#edl").textContent=edl?"Listo":"Editar";
  if(!C.looks.length)return L.replaceChildren(el("div",{class:"vacio"},el("span",{style:"flex:1;min-width:220px"},"Un look guarda luces, colores y efectos para lanzarlos con un toque. Ármalos en Crear o empieza con unos de ejemplo."),el("button",{class:"pri",onclick:ejemplos},"Crear looks de ejemplo")));
- L.replaceChildren(...C.looks.map(l=>{if(edl){const i=el("input",{value:l.nombre,"aria-label":"Nombre del look",maxlength:40,onchange:()=>guarda({looks:C.looks.map(x=>x.id===l.id?{...x,nombre:i.value.trim()||x.nombre}:x)})});return el("div",{class:"pad"},tira(l),i,el("button",{class:"chi",onclick:()=>confirm("¿Borrar el look «"+l.nombre+"»?")&&guarda({looks:C.looks.filter(x=>x.id!==l.id)})},"Borrar"))}
-  const on=S.look===l.id;return el("button",{class:"pad"+(on?" on":""),"aria-pressed":on,onclick:()=>orden(on?"soltar":"look",on?{}:l)},tira(l),l.nombre,el("small",{},on?"Al aire. Toca para soltar":l.efectos.length?l.efectos.map(e=>NEF[e.tipo]).join(" + "):"Fijo"))}))}
+ L.replaceChildren(...C.looks.filter(l=>edl||!mom||l.momento===mom).map(l=>{if(edl){const i=el("input",{value:l.nombre,"aria-label":"Nombre del look",maxlength:40,onchange:()=>guarda({looks:C.looks.map(x=>x.id===l.id?{...x,nombre:i.value.trim()||x.nombre}:x)})});return el("div",{class:"pad"},tira(l),i,(()=>{const q=el("select",{"aria-label":"Momento",onchange:()=>guarda({looks:C.looks.map(x=>x.id===l.id?{...x,momento:q.value}:x)})},el("option",{value:""},"Sin momento"),...MOM.map(m=>el("option",{},m)));q.value=l.momento||"";return q})(),el("button",{class:"chi",onclick:()=>confirm("¿Borrar el look «"+l.nombre+"»?")&&guarda({looks:C.looks.filter(x=>x.id!==l.id)})},"Borrar"))}
+  const on=S.look===l.id;return el("button",{class:"pad"+(on?" on":""),"aria-pressed":on,onclick:()=>on?orden("soltar",{}):lanza(l)},tira(l),l.nombre,el("small",{},on?(S.auto?"Al aire, en automático":"Al aire. Toca para soltar"):(l.momento&&!mom?l.momento+" · ":"")+(l.efectos.length?l.efectos.map(e=>NEF[e.tipo]).join(" + "):"Fijo")))}))}
 $("#edl").onclick=()=>{edl=!edl;pLooks();estados()};
-async function ejemplos(){const pc=r=>{const p=coloresP().find(p=>r.test(p.nombre));return p&&p.n},ro=pc(/\bred\b|rojo/i),az=pc(/\bblue\b|azul/i),ma=pc(/magenta/i),na=pc(/orange|[aá]mbar|naranja/i),bl=pc(/^white|^blanco/i),vi=pc(/\blav/i)||ma;
- const gs=r=>C.grupos.filter(g=>r.test(g.nombre)&&/wash|beam|par|barra/i.test(g.nombre)&&!/\ball\b|todo|atomic|laser|l[aá]ser|fx/i.test(g.nombre)).map(g=>g.n),i=gs(/infierno/i),p=gs(/purga/i),c=gs(/cielo/i),t=[...i,...p,...c],L=[],fijo=(g,col,d=100)=>g.flatMap(n=>[[n,"dim",d],[n,"p4",col]]);
- const add=(nombre,base,efectos=[])=>L.push({id:Date.now().toString(36)+L.length,nombre,base,efectos,bpm:S.bpm}),ef=(tipo,grupos,x)=>({tipo,grupos,tiempos:2,min:0,max:100,colores:[],...x});
- if(i.length&&ro)add("Infierno rojo",fijo(i,ro));if(p.length&&vi)add("Purga morada",fijo(p,vi));if(c.length&&az)add("Cielo azul",fijo(c,az));if(t.length&&na)add("Cena cálida",fijo(t,na,60));if(t.length>1&&bl)add("Ola blanca",fijo(t,bl),[ef("ola",t,{tiempos:8,min:25})]);if(t.length>1&&ro&&az&&ma)add("Fiesta",t.map(n=>[n,"dim",100]),[ef("cruzado",t,{colores:[ro,az,ma]})]);
- if(!L.length)return aviso("No encontré grupos y colores con nombres conocidos. Ármalos en Crear.",true);guarda({looks:L},L.length+" looks creados. Pruébalos y edítalos a tu gusto.")}
+async function ejemplos(){const pc=r=>{const p=coloresP().find(p=>r.test(p.nombre));return p&&p.n},ro=pc(/\bred\b|rojo/i),az=pc(/\bblue\b|azul/i),ma=pc(/magenta/i),na=pc(/orange|naranja/i),bl=pc(/^white|^blanco/i),vi=pc(/\blav|violeta|morado/i)||ma,ve=pc(/^green|verde/i),cy=pc(/cyan|cian/i),ca=pc(/\bcto\b|[aá]mbar|amber/i)||na;
+ const t=LUG.length?LUG.flatMap(z=>idsZ(z,x=>/wash|par\b|par led/i.test(x))):C.grupos.filter(g=>/wash/i.test(g.nombre)&&!/\ball\b|todo|simetric/i.test(g.nombre)).map(g=>g.n);
+ const L=[],dim=d=>t.map(n=>[n,"dim",d]),col=c=>t.map(n=>[n,"p4",c]),ef=(tipo,x)=>({tipo,grupos:t,tiempos:2,min:0,max:100,colores:[],...x}),add=(ok,momento,nombre,base,efectos=[])=>ok.every(Boolean)&&L.push({id:Date.now().toString(36)+L.length,nombre,momento,base,efectos,bpm:S.bpm});
+ if(t.length<2||!bl)return aviso("No encontré luces wash y colores con nombres conocidos. Arma los looks en Crear.",true);
+ add([na],"Cena","Cena cálida",[...dim(45),...col(na)]);add([ca],"Cena","Cena de velas",col(ca),[ef("respirar",{tiempos:16,min:25,max:45})]);
+ add([vi],"Previa","Previa violeta",[...dim(60),...col(vi)]);add([az],"Previa","Previa en ola",col(az),[ef("ola",{tiempos:16,min:30,max:80})]);
+ add([ro,az,ma],"Fiesta","Fiesta cruzada",dim(100),[ef("cruzado",{colores:[ro,az,ma,...(ve?[ve]:[])]})]);add([ro],"Fiesta","Carrera roja",col(ro),[ef("recorrido",{tiempos:.5,min:10})]);add([az,ma],"Fiesta","Relevo",dim(100),[ef("relevo",{tiempos:1,colores:[az,ma,...(cy?[cy]:[])]})]);add([bl],"Fiesta","Golpe blanco",col(bl),[ef("golpe",{tiempos:1,min:20})]);
+ add([bl],"Show en vivo","Show blanco",[...dim(80),...col(bl)]);add([az],"Show en vivo","Balada",col(az),[ef("respirar",{tiempos:8,min:35,max:70})]);
+ add([ro,ma,ve],"Cumpleaños","Cumpleaños",[],[ef("chispas",{tiempos:.5,min:45}),ef("relevo",{tiempos:1,colores:[ro,na||ro,ve,az||ve,ma]})]);
+ add([bl],"Cierre","Cierre",[...dim(90),...col(bl)]);
+ const ya=new Set(C.looks.map(l=>l.nombre)),n=L.filter(l=>!ya.has(l.nombre));if(!n.length)return aviso("Ya tienes todos los looks de ejemplo.",true);guarda({looks:[...C.looks,...n]},n.length+" looks creados. Pruébalos y edítalos a tu gusto.")}
+$("#masl").onclick=ejemplos;
 /* en vivo */
 const PELIGRO=/^\s*(del|sto|shut|reb|rest|loads|news|saves|upd|ass|rem|cop|mov|cle\w*\s+sh|psr|imp|sel.*dr|edi|cut|pas|lab|setip|update)/i;
 function corre(c){if(PELIGRO.test(c)&&!confirm("Este comando puede cambiar el show o el equipo:\n\n"+c+"\n\n¿Enviarlo?"))return false;manda(c);return true}
 const vacio=t=>el("p",{class:"nota",style:"grid-column:1/-1;margin:0"},t);
 function bFav(f){
- if(f.modo==="hold"){const b=el("button",{class:"pad hold"},f.nombre,el("small",{},"Mantén · "+f.ejec));b.onpointerdown=e=>{if(!e.button)aprieta(b,f.ejec)};b.onkeydown=e=>{if(e.key===" "||e.key==="Enter"){e.preventDefault();if(!e.repeat)aprieta(b,f.ejec)}};b.oncontextmenu=e=>e.preventDefault();return b}
- if(f.modo==="onoff")return el("div",{class:"pad par"},f.nombre,el("div",{},el("button",{"aria-label":"Encender "+f.nombre,onclick:()=>manda("Go Executor "+f.ejec)},"Go"),el("button",{"aria-label":"Apagar "+f.nombre,onclick:()=>manda("Off Executor "+f.ejec)},"Off")));
+ if(f.modo==="hold"){const b=el("button",{class:"pad hold"},f.nombre,el("small",{},"Mantén · "+f.ejec));b.onpointerdown=e=>{if(!e.button&&okNombre(f.nombre))aprieta(b,f.ejec)};b.onkeydown=e=>{if(e.key===" "||e.key==="Enter"){e.preventDefault();if(!e.repeat)aprieta(b,f.ejec)}};b.oncontextmenu=e=>e.preventDefault();return b}
+ if(f.modo==="onoff")return el("div",{class:"pad par"},f.nombre,el("div",{},el("button",{"aria-label":"Encender "+f.nombre,onclick:()=>okNombre(f.nombre)&&manda("Go Executor "+f.ejec)},"Go"),el("button",{"aria-label":"Apagar "+f.nombre,onclick:()=>manda("Off Executor "+f.ejec)},"Off")));
  return el("button",{class:"pad",onclick:()=>{if(f.confirmar&&!confirm("¿Lanzar «"+f.nombre+"»?"))return;corre(f.cmd)}},f.nombre,el("small",{},f.cmd))}
 function pVivo(){$("#favs").replaceChildren(...(C.favoritos.length?C.favoritos.map(bFav):[vacio("Agrega humo, destellos o macros desde Ajustes → Botones de En vivo.")]));
  const M=C.macros.filter(m=>!/color picker/i.test(m.nombre));$("#macros").replaceChildren(...(M.length?M.map(m=>el("button",{class:"pad",onclick:()=>{if(confirm("¿Lanzar la macro «"+m.nombre+"»?"))manda("Go Macro "+m.n)}},m.nombre,el("small",{},"Macro "+m.n))):[vacio("No hay macros.")]));
  const l=C.ejecutores.slice().sort((a,b)=>a.p-b.p||a.n-b.n);$("#execs").replaceChildren(...(l.length?l.map(x=>{const id=x.p+"."+x.n,d=el("div",{class:"fad v"}),c=el("div",{class:"ex"},el("b",{title:x.nombre},x.nombre));
   if(x.n<=90){c.append(d);const f=fader(d,true,x.nombre,v=>{vex[id]=v;suave("e"+id,"cmd",{cmd:"Executor "+id+" At "+v})});if(vex[id]!=null)f.pinta(vex[id])}
-  c.append(el("button",{onclick:()=>manda("Go Executor "+id)},"Go"),el("button",{onclick:()=>manda("Off Executor "+id)},"Off"),el("small",{},id));return c}):[vacio("Aún no hay ejecutores. Usa Ajustes → Traer del show.")]))}
+  c.append(el("button",{onclick:()=>okNombre(x.nombre)&&manda("Go Executor "+id)},"Go"),el("button",{onclick:()=>manda("Off Executor "+id)},"Off"),el("small",{},id));return c}):[vacio("Aún no hay ejecutores. Usa Ajustes → Traer del show.")]))}
 /* ajustes */
 function filaFav(f={}){const m=f.modo||"cmd",sl=el("select",{"aria-label":"Tipo"},...[["hold","Mantener oprimido"],["onoff","Go y Off"],["cmd","Comando"]].map(o=>el("option",{value:o[0]},o[1])));sl.value=m;
  const v=el("input",{"aria-label":"Ejecutor o comando",value:(m==="cmd"?f.cmd:f.ejec)||"",spellcheck:"false"}),k=el("input",{type:"checkbox",style:"min-height:0"});k.checked=!!f.confirmar;const kl=el("label",{class:"fila",style:"gap:6px"},k,"Confirmar");
@@ -1412,7 +1684,7 @@ $("#masfav").onclick=()=>filaFav();
 $("#gfav").onclick=async()=>{const f=[];for(const r of $$("#edfav .fav")){const i=r.querySelectorAll("input"),modo=r.querySelector("select").value,v=i[1].value.trim(),nombre=i[0].value.trim()||v;if(!v)continue;
  if(modo==="cmd")f.push({nombre,modo,cmd:v,confirmar:i[2].checked});else{if(!/^\d+\.\d+$/.test(v))return aviso("«"+nombre+"»: escribe página.ejecutor, por ejemplo 1.120.");f.push({nombre,modo,ejec:v,cmd:"Toggle Executor "+v})}}
  try{carga((await api("config",{favoritos:f})).config);aviso("Botones guardados.",true)}catch(e){aviso(e.message)}};
-function carga(c){C=c;const ids=new Set(C.grupos.map(g=>g.n));[...sel].forEach(n=>ids.has(n)||sel.delete(n));$("#edfav").replaceChildren();C.favoritos.forEach(filaFav);$("#pag").value=C.pagina||1;pGrupos();pPanel();pVivo();pAire();pLooks();estados()}
+function carga(c){C=c;C.looks=C.looks||[];const q=leeLugar(C.lugar||"");LUG=q.Z;LAMP=q.M;if(document.activeElement!==$("#lugar"))$("#lugar").value=C.lugar||"";[...sel].forEach(n=>n<0&&!LAMP[-n]&&sel.delete(n));pRitmo();pMidi();const ids=new Set(C.grupos.map(g=>g.n));[...sel].forEach(n=>n<0||ids.has(n)||sel.delete(n));$("#edfav").replaceChildren();C.favoritos.forEach(filaFav);$("#pag").value=C.pagina||1;pGrupos();pPanel();pVivo();pAire();pLooks();estados()}
 function ver(s){$$("section").forEach(x=>x.classList.toggle("ver",x.id===s));$$("nav button").forEach(b=>b.setAttribute("aria-current",b.dataset.s===s));$("main").scrollTop=0}
 $$("nav button").forEach(b=>b.onclick=()=>ver(b.dataset.s));
 let leyendo=false;
@@ -1434,8 +1706,25 @@ function pLuces(){$("#lword").style.display=INF?"":"none";if(!INF)return;const L
   ...(INF.avisos.length?[el("div",{class:"avs"},el("b",{},"Para revisar"),el("ul",{},...INF.avisos.map(a=>el("li",{},a))))]:[]),
   el("div",{class:"tabs",style:"max-width:720px;overflow-x:auto"},...[["","Todas"],...us.map(u=>[u,"Universo "+u]),...(sin?[["sin","Sin dirección"]]:[])].map(([k,n])=>el("button",{style:"white-space:nowrap","aria-selected":fu===k,onclick:()=>{fu=k;pLuces()}},n))),
   el("table",{},el("thead",{},el("tr",{},...["Dirección","Canales","ID","Nombre","Tipo","Capa"].map(h=>el("th",{},h)))),el("tbody",{},...ver.map(x=>el("tr",{},el("td",{class:"d"},x.dirs.length?dir(x.dirs[0]):"—"),el("td",{class:"n"},x.canales||"—"),el("td",{class:"n"},(x.clase==="F"?"":"Ch ")+x.id),el("td",{},x.nombre||"—"),el("td",{},x.tipo||"—"),el("td",{},x.capa||"—"))))))}
+/* zonas, copia, rapidez, iPad */
+$("#glugar").onclick=async()=>{const q=leeLugar($("#lugar").value),o=$("#lugarmsg");if(q.mal.length)return o.textContent="Revisa la línea "+q.mal.join(", ")+". Puede ser el formato o una luz repetida.";$("#lugar").blur();vista="mapa";try{carga((await api("config",{lugar:$("#lugar").value})).config);o.textContent=q.Z.length?q.Z.length+" zonas y "+Object.keys(q.M).length+" luces. Míralas en Crear.":"Sin zonas."}catch(e){o.textContent=e.message}};
+$("#copia").onclick=async()=>{if(!confirm("La consola va a guardar el show con un nombre nuevo y a seguir trabajando en esa copia.\n\n¿Guardar copia?"))return;try{const r=await api("copia");aviso("Comando enviado. El show debe llamarse ahora «"+r.nombre+"»: compruébalo en la consola.",true)}catch(e){aviso(e.message)}};
+function pRitmo(){$("#ritmo").replaceChildren(...[[50,"Normal"],[100,"Alta"],[200,"Máxima"]].map(([v,n])=>el("button",{"aria-pressed":(C.ritmo||50)===v,onclick:async()=>{try{C=(await api("config",{ritmo:v})).config;pRitmo()}catch(e){aviso(e.message)}}},n)))}
+let firmaR="";function pRemoto(r){const f=JSON.stringify(r);if(REM||!r||f===firmaR)return;firmaR=f;$("#rem0").replaceChildren(...(r.activo?[el("p",{style:"margin:0 0 6px"},"Abre en el iPad o celular: ",el("code",{},r.url)),el("div",{class:"pin"},r.pin),el("p",{class:"nota"},"La conexión no va cifrada: úsala solo en la red del trabajo, nunca en la de invitados.")]:[]),el("button",{onclick:async()=>{try{pRemoto((await api("remoto",{activo:!r.activo})).remoto)}catch(e){aviso(e.message)}}},r.activo?"Apagar acceso":"Permitir acceso"))}
+/* MIDI: lo alimenta la ventana de la app */
+let mdev=null,apr=null;window.midiListo=d=>{mdev=d;pMidi()};
+const DEST=()=>[["tap","Marcar tempo"],["soltar","Soltar todo"],["auto","Parar automático"],...LUG.filter(z=>idsZ(z,t=>!NOLUZ.test(t)).length).map(z=>["zona:"+z.nombre,"Intensidad de "+z.nombre+" (fader)"]),...C.looks.map(l=>["look:"+l.id,"Look "+l.nombre]),...C.favoritos.map(f=>["fav:"+f.nombre,"Botón "+f.nombre])];
+function pMidi(){const m=$("#midimsg"),q=$("#mdest"),v=q.value;m.textContent=mdev===null?"Esta función necesita la ventana nueva de la app: repite una vez el comando de instalación.":mdev.length?"Conectado: "+mdev.join(", ")+". Elige qué controlar, pulsa Asignar y mueve un control.":"No veo ningún controlador. Conéctalo por USB y ponlo en modo MIDI.";$("#midiadd").style.display=mdev&&mdev.length?"":"none";
+ q.replaceChildren(...DEST().map(([k,n])=>el("option",{value:k},n)));if(v)q.value=v;$("#mapr").textContent=apr?"Mueve el control…":"Asignar control";const N=Object.fromEntries(DEST());
+ $("#mlista").replaceChildren(...Object.entries(C.midi||{}).map(([k,d])=>el("div",{class:"it"},el("b",{},N[d]||"Ya no existe"),el("small",{},"Control "+k),el("button",{class:"chi lim",onclick:()=>{const x={...C.midi};delete x[k];guardaM(x)}},"Quitar"))))}
+async function guardaM(x){try{C=(await api("config",{midi:x})).config;pMidi()}catch(e){aviso(e.message)}}
+$("#mapr").onclick=()=>{apr=apr?null:$("#mdest").value;pMidi()};
+window.midi=(s,n,v)=>{const suelto=(s&240)===128||(s&240)===144&&!v,k=((s&240)===128?s+16:s)+":"+n;if(apr){if(suelto)return;const d=apr;apr=null;return guardaM({...C.midi,[k]:d})}const d=(C.midi||{})[k];if(!d||E.estado!=="conectado")return;const x=d.slice(d.indexOf(":")+1);
+ if(d.startsWith("zona:")){const z=LUG.find(z=>z.nombre===x);if(z)suave("z"+x,"poner",{grupos:idsZ(z,t=>!NOLUZ.test(t)),attr:"dim",val:Math.round(v/127*100)});return}
+ if(d.startsWith("fav:")){const f=C.favoritos.find(f=>f.nombre===x);if(!f)return;if(/l[aá]ser/i.test(f.nombre))return suelto||aviso("El láser solo se prende con el mouse.",true);if(f.modo==="hold")return suelto?suelta():aprieta(document.createElement("i"),f.ejec);if(suelto||!v)return;return f.modo==="onoff"?manda("Go Executor "+f.ejec):f.confirmar||PELIGRO.test(f.cmd)?aviso("Ese botón pide confirmar: lánzalo con el mouse.",true):manda(f.cmd)}
+ if(suelto||!v)return;if(d==="tap")return tap();if(d==="soltar")return orden("soltar",{});if(d==="auto")return orden("auto",{});const l=C.looks.find(l=>l.id===x);if(l)lookLaser(l)?aviso("Ese look tiene láser: lánzalo con el mouse.",true):S.look===l.id?orden("soltar",{}):orden("look",{...l,suave:+PREF.suave})};
 /* comandos */
-const hist=[];let hi=0;$("#fcmd").onsubmit=e=>{e.preventDefault();const c=$("#cmd").value.trim();if(c&&corre(c)){hist.push(c);hi=hist.length;$("#cmd").value=""}};
+const hist=[];let hi=0;$("#cmd").addEventListener("paste",e=>{const t=(e.clipboardData.getData("text")||"").split(/[\r\n]+/).map(x=>x.trim()).filter(Boolean);if(t.length<2)return;e.preventDefault();if(confirm("¿Enviar estos "+t.length+" comandos, uno por uno?\n\n"+t.join("\n")))t.forEach(c=>{hist.push(c);manda(c)});hi=hist.length});$("#fcmd").onsubmit=e=>{e.preventDefault();const c=$("#cmd").value.trim();if(c&&corre(c)){hist.push(c);hi=hist.length;$("#cmd").value=""}};
 $("#cmd").onkeydown=e=>{if(e.key==="ArrowUp"&&hi>0){e.preventDefault();$("#cmd").value=hist[--hi]}else if(e.key==="ArrowDown"&&hi<hist.length){e.preventDefault();$("#cmd").value=hist[++hi]||""}};
 /* tempo */
 let taps=[];function tap(){const t=performance.now();taps=taps.filter(x=>t-x<2500).slice(-7);if(taps.length&&t-taps[taps.length-1]>2000)taps=[];taps.push(t);if(taps.length>2)orden("bpm",{bpm:Math.max(30,Math.min(240,60000*(taps.length-1)/(t-taps[0]))),ahora:true})}
@@ -1449,14 +1738,18 @@ function anima(){requestAnimationFrame(anima);if(++cuadro%2)return;const p=pos()
  luces.forEach((b,g)=>{b.style.opacity=D[g]!=null?D[g]/100:K[g]!=null?1:0;b.style.background=K[g]!=null?cssP(K[g]):"#f4f2f6"});
  if(tab==="fx"&&!quieto.matches)prev.forEach(([t,is])=>{const v=valores({tipo:t,tiempos:t==="respirar"||t==="ola"?4:1,min:8,max:100,...DEMO},5,p,S.bpm);is.forEach((x,i)=>{if(ESC.includes(t))x.style.background=CDEMO[v[i]];else x.style.opacity=v[i]/100})})}
 anima();
-let son=false;function estados(){const c=E.estado==="conectado";document.body.classList.toggle("des",!c);$$("#vivo button,#crear button,#fcmd button,#tap,#negro,#soltar2").forEach(b=>{if(!["edl"].includes(b.id)&&!b.closest("#tabs"))b.disabled=!c&&!(b.closest("#looks")&&edl)});$("#bimp").disabled=!c||leyendo;if($("#lleer").textContent!=="Leyendo…")$("#lleer").disabled=!c}
-async function sondeo(){if(son)return;son=true;try{const r=await fetch("/api/estado?desde="+ult,{headers:{"X-Luces":TOKEN}});if(r.status===403)return location.reload();E=await r.json();escena(E.escena);
+let son=false;function estados(){const c=E.estado==="conectado";document.body.classList.toggle("des",!c);$$("#vivo button,#crear button,#fcmd button,#tap,#negro,#soltar2,#seguro,#copia").forEach(b=>{if(!["edl"].includes(b.id)&&!b.closest("#tabs,#vistas"))b.disabled=!c&&!(b.closest("#looks")&&edl)});$("#bimp").disabled=!c||leyendo;if($("#lleer").textContent!=="Leyendo…")$("#lleer").disabled=!c}
+async function sondeo(){if(son)return;son=true;try{const r=await fetch("/api/estado?desde="+ult,{headers:{"X-Luces":TOKEN}});if(r.status===403)return REM?pidePin():location.reload();E=await r.json();escena(E.escena);pRemoto(E.remoto);alerta();
  const L=$("#log"),abajo=L.scrollHeight-L.scrollTop-L.clientHeight<40;E.log.forEach(l=>{if(l.n<=ult)return;ult=l.n;L.append(el("div",{class:l.t},(l.t==="yo"?"> ":"")+l.x))});while(L.childElementCount>500)L.firstChild.remove();if(abajo)L.scrollTop=L.scrollHeight}
  catch(e){E={estado:"caido"}}finally{son=false}
  const c=E.estado==="conectado",d=$("#est");d.className=c?(E.login==="ok"?"ok":"med"):E.estado==="conectando"?"med":"";d.title=d.lastElementChild.textContent=E.estado==="caido"?"El programa está cerrado":c?(E.demo?"Demo, sin luces reales":E.login==="ok"?"Conectado":"Conectado, login sin confirmar: mira Comandos"):E.estado==="conectando"?"Conectando…":E.error||"Sin conexión";
  const nv=$("#nueva");nv.style.display=E.lista?"":"none";nv.textContent="Reiniciar en "+E.lista;$("#ver").textContent=E.version||"";$("#actmsg").textContent=E.act||"";estados()}
-setInterval(sondeo,700);
-(async()=>{ver("ajustes");pPanel();pAire();try{const r=await api("leer");carga(r.config);$("#ip").value=r.config.ip||"";$("#usuario").value=r.config.usuario||"";await sondeo();if(E.estado==="conectado")ver("vivo")}catch(e){aviso(e.message)}})();
+setInterval(()=>TOKEN&&sondeo(),700);
+function pidePin(){try{delete sessionStorage.adcpase}catch(e){}$("#entra").classList.add("ver");$("#pin").focus()}
+$("#fpin").onsubmit=async e=>{e.preventDefault();try{const x=await fetch("/api/entrar",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({pin:$("#pin").value})}),j=await x.json();if(!x.ok)throw Error(j.error);TOKEN=j.pase;try{sessionStorage.adcpase=TOKEN}catch(e){}$("#entra").classList.remove("ver");$("#pinmsg").textContent="";arranca()}catch(e){$("#pinmsg").textContent=e.message;$("#pin").value=""}};
+async function arranca(){carga((await api("leer")).config);await sondeo();ver("vivo")}
+if(REM){document.body.classList.add("rem");try{TOKEN=sessionStorage.adcpase||""}catch(e){}TOKEN?arranca().catch(pidePin):pidePin()}
+REM||(async()=>{ver("ajustes");pPanel();pAire();try{const r=await api("leer");carga(r.config);$("#ip").value=r.config.ip||"";$("#usuario").value=r.config.usuario||"";await sondeo();if(E.estado==="conectado")ver("vivo")}catch(e){aviso(e.message)}})();
 </script></body></html>"""
 
 
