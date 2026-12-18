@@ -23,11 +23,13 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
+import urllib.parse
 import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "5.0.0"
+VERSION = "5.1.0"
 REPO = "Brainwasher77/adc-dmx"
 PUERTO_WEB = int(os.environ.get("LUCES_PUERTO", "8765"))
 PUERTO_MA = 30000
@@ -890,6 +892,32 @@ def rotulo(x):
     return "%s %d%s" % ("Fixture" if x["clase"] == "F" else "Channel", x["id"], " " + x["nombre"] if x["nombre"] else "")
 
 
+def carpeta_planos():
+    return os.path.join(os.path.expanduser(os.environ.get("LUCES_INFORMES", "~/ADC-DMX")), "planos")
+
+
+def leer_planos():
+    """Imágenes PNG o JPG de la carpeta de planos. Se quedan en este equipo, nunca van al repositorio."""
+    sal, carpeta = {}, carpeta_planos()
+    try:
+        archivos = sorted(os.listdir(carpeta))
+    except OSError:
+        return sal
+    areas = {}
+    try:
+        with open(os.path.join(carpeta, "zonas.json"), encoding="utf-8") as f:
+            areas = json.load(f)
+    except (OSError, ValueError):
+        pass
+    for a in archivos:
+        nombre, ext = os.path.splitext(a)
+        if ext.lower() in (".png", ".jpg", ".jpeg") and not a.startswith("."):
+            # macOS puede guardar las tildes separadas de la letra
+            z = areas.get(unicodedata.normalize("NFC", nombre)) if isinstance(areas, dict) else None
+            sal[unicodedata.normalize("NFC", nombre)] = {"archivo": a, "areas": z if isinstance(z, dict) else {}}
+    return sal
+
+
 def guardar_informe(inf, crudo=None):
     carpeta = os.path.expanduser(os.environ.get("LUCES_INFORMES", "~/ADC-DMX"))
     os.makedirs(carpeta, exist_ok=True)
@@ -1182,6 +1210,18 @@ class Web(BaseHTTPRequestHandler):
                                     "lista": act.lista, "act": act.mensaje,
                                     "escena": escena.resumen(), "remoto": remoto.resumen() if not self.remota else None,
                                     "log": ma.desde(int(m.group(1)) if m else 0) if not self.remota else []})
+        if self.path.startswith("/api/plano"):
+            if not self._pase_ok():
+                return self._resp(403, {"error": "Recarga la página"})
+            planos = leer_planos()
+            if self.path == "/api/planos":
+                return self._resp(200, {"planos": {k: v["areas"] for k, v in planos.items()}})
+            p = planos.get(urllib.parse.unquote(self.path[len("/api/plano/"):]))
+            try:
+                with open(os.path.join(carpeta_planos(), p["archivo"]), "rb") as f:
+                    return self._resp(200, f.read(20000000), "image/png" if p["archivo"].lower().endswith("png") else "image/jpeg")
+            except (OSError, TypeError):
+                pass
         return self._resp(404, {"error": "No existe"})
 
     def do_POST(self):
@@ -1247,6 +1287,11 @@ class Web(BaseHTTPRequestHandler):
                 nombre = "ADC copia " + time.strftime("%Y-%m-%d %H.%M")
                 ma.enviar('SaveShow "%s"' % nombre)
                 return self._resp(200, {"nombre": nombre})
+            if self.path == "/api/carpeta":
+                os.makedirs(carpeta_planos(), exist_ok=True)
+                if sys.platform == "darwin":
+                    subprocess.Popen(["/usr/bin/open", carpeta_planos()])
+                return self._resp(200, {"ok": True})
             if self.path == "/api/remoto":
                 (remoto.prender if d.get("activo") else remoto.apagar)()
                 return self._resp(200, {"remoto": remoto.resumen()})
@@ -1455,6 +1500,9 @@ footer .fila{flex-wrap:nowrap}footer label{color:var(--s);white-space:nowrap}
 .foco i{position:absolute;inset:0;opacity:0}.foco span{position:relative;text-shadow:0 0 3px #000,0 0 3px #000,0 0 2px #000}
 .foco.q{border-radius:6px}.foco.b{border-radius:6px;width:46px;height:24px;margin:-12px 0 0 -23px}.foco.v{border-radius:6px;width:70px;height:30px;margin:-15px 0 0 -35px;font-family:inherit}.foco.l{border-radius:10px 10px 50% 50%}
 .foco[aria-pressed=true]{border-color:var(--m);box-shadow:0 0 0 2px var(--m)}
+.plano img{display:block;width:100%;pointer-events:none;user-select:none;-webkit-user-select:none}
+.cp .foco{width:27px;height:27px;margin:-13px 0 0 -13px;font-size:9px;border-width:2px;border-color:#77717f}.cp .foco.b{width:34px;height:19px;margin:-9px 0 0 -17px}.cp .foco.v{width:60px;height:26px;margin:-13px 0 0 -30px}
+.grande{grid-template-columns:minmax(0,1fr) 330px!important}.grande>:first-child{grid-row:1/3}.grande .mapa{max-width:900px;margin:auto}.grande .cp .foco{width:38px;height:38px;margin:-19px 0 0 -19px;font-size:11px}.grande .cp .foco.b{width:50px;height:26px;margin:-13px 0 0 -25px}.grande .air{grid-column:auto!important}
 .mueve .foco{cursor:grab;touch-action:none;border-style:dashed}
 #alerta{display:none;background:#5a2320;border:1px solid var(--r);border-radius:12px;padding:10px 16px;margin-bottom:16px;align-items:center;gap:14px}#alerta.ver{display:flex}#alerta b{flex:1}
 #seguro{min-width:44px;padding:8px}#seguro svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;display:block;margin:auto}
@@ -1482,7 +1530,7 @@ textarea{width:100%;min-height:170px;background:var(--f);color:var(--t);border:1
  <details><summary>Macros del show</summary><div id="macros" class="rej"></div></details>
 </section>
 <section id="crear"><div class="crear">
- <div class="caja"><div class="cab"><h3 id="seltxt">1. Elige luces</h3><div class="der"><button id="quitar" class="lim chi">Ninguna</button></div></div><div class="tabs" id="vistas" style="margin:0 0 14px"></div><div id="mapa" class="mapa"></div><div id="grupos"></div></div>
+ <div class="caja"><div class="cab"><h3 id="seltxt">1. Elige luces</h3><div class="der"><button id="amplia" class="lim chi">Ampliar</button><button id="quitar" class="lim chi">Ninguna</button></div></div><div class="tabs" id="vistas" style="margin:0 0 14px"></div><div id="mapa" class="mapa"></div><div id="grupos"></div></div>
  <div class="caja"><h3 style="margin-bottom:12px">2. Dales luz, color o un efecto</h3>
   <div class="fila"><div id="dim" class="fad h"></div><button data-dim="0">0</button><button data-dim="50">50</button><button data-dim="100">Full</button></div>
   <div class="tabs" id="tabs" role="tablist"></div><div id="panel"></div></div>
@@ -1505,7 +1553,7 @@ textarea{width:100%;min-height:170px;background:var(--f);color:var(--t);border:1
  <div class="caja"><h3>ADC-DMX <span id="ver" style="font-family:var(--mono);color:var(--v)"></span></h3><p class="nota">Las versiones nuevas se bajan solas y se aplican al volver a abrir la app.</p>
  <div class="fila"><button id="buscar">Buscar actualización</button><span id="actmsg" role="status" class="nota" style="margin:0"></span></div></div></div></div>
  <div class="aju">
- <div class="caja"><h3>Zonas y luces del lugar</h3><p class="nota">Una línea por zona. Así Crear muestra el mapa y los efectos van de lámpara en lámpara.</p><textarea id="lugar" spellcheck="false" aria-label="Zonas y luces" placeholder="Piso 1 / Pista: wash 201-206; beam 1-4; laser 401"></textarea><div class="fila" style="margin-top:10px"><button id="glugar" class="pri">Guardar zonas</button><span id="lugarmsg" role="status" class="nota" style="margin:0"></span></div></div>
+ <div class="caja"><h3>Zonas y luces del lugar</h3><p class="nota">Una línea por zona. Así Crear muestra el mapa y los efectos van de lámpara en lámpara.</p><textarea id="lugar" spellcheck="false" aria-label="Zonas y luces" placeholder="Piso 1 / Pista: wash 201-206; beam 1-4; laser 401"></textarea><div class="fila" style="margin-top:10px"><button id="glugar" class="pri">Guardar zonas</button><span id="lugarmsg" role="status" class="nota" style="margin:0"></span></div><h3 style="margin:22px 0 6px">Planos</h3><p class="nota">Pon en la carpeta una imagen por zona o piso, con el mismo nombre. Se quedan en este Mac.</p><div class="fila"><button id="pcarp">Abrir carpeta</button><button id="pleer">Leer planos</button><span id="pmsg" role="status" class="nota" style="margin:0"></span></div></div>
  <div><div class="caja" style="margin-bottom:16px"><h3>iPad y celular</h3><p class="nota">Para operar desde otro equipo en la misma red. Se apaga al cerrar la app.</p><div id="rem0"></div></div>
  <div class="caja" style="margin-bottom:16px"><h3>Copia del show</h3><p class="nota">Guarda el show con la fecha en el nombre. La consola sigue trabajando en esa copia y el archivo anterior queda como estaba.</p><button id="copia">Guardar copia</button></div>
  <div class="caja"><h3>Rapidez de los efectos</h3><p class="nota">Más rápido se ve más suave, pero exige más a la consola. Si se pone lenta, baja a Normal.</p><div class="seg" id="ritmo"></div></div></div></div>
@@ -1590,13 +1638,23 @@ function nombres(gs){const k={};gs.forEach(g=>{const n=g<0&&LAMP[-g]?LAMP[-g].ti
 let vista="mapa",moviendo=false;
 function pVistas(){const hay=LUG.length>0;if(!hay)vista="grupos";$("#vistas").style.display=hay?"":"none";$("#vistas").replaceChildren(...[["mapa","Mapa"],["grupos","Grupos del show"]].map(([k,n])=>el("button",{"aria-selected":vista===k,onclick:()=>{vista=k;sel.clear();pGrupos();pPanel()}},n)));$("#mapa").style.display=vista==="mapa"?"":"none";$("#grupos").style.display=vista==="grupos"?"":"none"}
 function alterna(ids){const t=ids.every(n=>sel.has(n));ids.forEach(n=>t?sel.delete(n):sel.add(n));$$(".foco").forEach(b=>b.setAttribute("aria-pressed",sel.has(+b.dataset.n)));cambioSel()}
-function pMapa(){const M=$("#mapa");M.replaceChildren();M.classList.toggle("mueve",moviendo);let piso=null;LUG.forEach(z=>{if(z.piso!==piso){piso=z.piso;if(piso)M.append(el("h4",{},piso))}
-  const filas=[];z.tipos.forEach(t=>{const por=/video/i.test(t.tipo)?3:/barra/i.test(t.tipo)?5:7;for(let i=0;i<t.ids.length;i+=por)filas.push([t,t.ids.slice(i,i+por),por])});
-  const pl=el("div",{class:"plano",style:"height:"+(filas.length*44+6)+"px"});filas.forEach(([t,ids],f)=>ids.forEach((n,i)=>{const p=(C.posiciones||{})[n]||[(i+.5)/ids.length*100,(f+.5)/filas.length*100],luz=el("i"),cl=/atomic|strike|strobe/i.test(t.tipo)?" q":/barra/i.test(t.tipo)?" b":/video/i.test(t.tipo)?" v":/l[aá]ser/i.test(t.tipo)?" l":"";luces.set(-n,luz);
-   const b=el("button",{class:"foco"+cl,"data-n":-n,title:nomG(-n),"aria-label":nomG(-n),"aria-pressed":sel.has(-n),style:`left:${p[0]}%;top:${p[1]}%`},luz,el("span",{},LAMP[n].nombre||n));
-   b.onclick=()=>{if(!moviendo)alterna([-n])};b.onpointerdown=e=>{if(moviendo)b.setPointerCapture(e.pointerId)};b.onpointermove=e=>{if(!moviendo||!b.hasPointerCapture(e.pointerId))return;const r=pl.getBoundingClientRect(),q=[Math.max(4,Math.min(96,(e.clientX-r.left)/r.width*100)),Math.max(8,Math.min(92,(e.clientY-r.top)/r.height*100))].map(x=>Math.round(x*10)/10);b.style.left=q[0]+"%";b.style.top=q[1]+"%";(C.posiciones=C.posiciones||{})[n]=q};pl.append(b)}));
-  M.append(el("div",{class:"sala"},el("div",{class:"fila"},el("button",{class:"nz",title:"Elegir toda la zona, sin láser ni video",onclick:()=>alterna(idsZ(z,t=>!NOLUZ.test(t)).length?idsZ(z,t=>!NOLUZ.test(t)):idsZ(z))},z.nombre),...z.tipos.map(t=>el("button",{class:"chi",onclick:()=>alterna(t.ids.map(n=>-n))},t.ids.length+" "+t.tipo))),pl))});
- if(LUG.length)M.append(el("button",{class:"lim chi solo",onclick:()=>{if(moviendo)guarda({posiciones:C.posiciones||{}},"Posiciones guardadas.");moviendo=!moviendo;pMapa()}},moviendo?"Guardar posiciones":"Mover luces como están en el sitio"))}
+let PLANOS={},IMG={};
+async function leePlanos(aviso_){try{const h={headers:{"X-Luces":TOKEN}},x=await fetch("/api/planos",h);if(!x.ok)return;const P=(await x.json()).planos;Object.values(IMG).forEach(u=>URL.revokeObjectURL(u.src));IMG={};
+  for(const n in P){const b=await(await fetch("/api/plano/"+encodeURIComponent(n),h)).blob(),i=new Image;i.src=URL.createObjectURL(b);try{await i.decode();IMG[n]={src:i.src,r:i.naturalHeight/i.naturalWidth}}catch(e){delete P[n]}}PLANOS=P;if(vista==="mapa")pMapa();const n=Object.keys(P);$("#pmsg").textContent=n.length?"Planos: "+n.join(", ")+".":aviso_?"No encontré imágenes en la carpeta.":""}catch(e){}}
+$("#pcarp").onclick=()=>api("carpeta").catch(e=>aviso(e.message));$("#pleer").onclick=()=>leePlanos(true);
+$("#amplia").onclick=()=>{const g=$(".crear").classList.toggle("grande");$("#amplia").textContent=g?"Reducir":"Ampliar"};
+const planoDe=z=>Object.keys(PLANOS).find(p=>PLANOS[p][z.nombre])||(PLANOS[z.nombre]&&z.nombre)||(PLANOS[z.piso]&&z.piso)||"";
+function foco(t,n,p,pl,guardaK){const luz=el("i"),cl=/atomic|strike|strobe/i.test(t.tipo)?" q":/barra/i.test(t.tipo)?" b":/video/i.test(t.tipo)?" v":/l[aá]ser/i.test(t.tipo)?" l":"";luces.set(-n,luz);
+ const b=el("button",{class:"foco"+cl,"data-n":-n,title:nomG(-n),"aria-label":nomG(-n),"aria-pressed":sel.has(-n),style:`left:${p[0]}%;top:${p[1]}%`},luz,el("span",{},LAMP[n].nombre||n));
+ b.onclick=()=>{if(!moviendo)alterna([-n])};b.onpointerdown=e=>{if(moviendo)b.setPointerCapture(e.pointerId)};b.onpointermove=e=>{if(!moviendo||!b.hasPointerCapture(e.pointerId))return;const r=pl.getBoundingClientRect(),q=[Math.max(3,Math.min(97,(e.clientX-r.left)/r.width*100)),Math.max(3,Math.min(97,(e.clientY-r.top)/r.height*100))].map(x=>Math.round(x*10)/10);b.style.left=q[0]+"%";b.style.top=q[1]+"%";(C.posiciones=C.posiciones||{})[guardaK]=q};pl.append(b)}
+const cabZ=z=>el("div",{class:"fila"},el("button",{class:"nz",title:"Elegir toda la zona, sin láser ni video",onclick:()=>alterna(idsZ(z,t=>!NOLUZ.test(t)).length?idsZ(z,t=>!NOLUZ.test(t)):idsZ(z))},z.nombre),...z.tipos.map(t=>el("button",{class:"chi",onclick:()=>alterna(t.ids.map(n=>-n))},t.ids.length+" "+t.tipo)));
+function filasZ(z,por){const F=[];z.tipos.forEach(t=>{const m=por||(/video/i.test(t.tipo)?3:/barra/i.test(t.tipo)?5:7);for(let i=0;i<t.ids.length;i+=m)F.push([t,t.ids.slice(i,i+m)])});return F}
+function pMapa(){const M=$("#mapa"),hechos=new Set();M.replaceChildren();M.classList.toggle("mueve",moviendo);let piso=null;LUG.forEach(z=>{const pn=planoDe(z);if(pn&&hechos.has(pn))return;if(z.piso!==piso){piso=z.piso;if(piso)M.append(el("h4",{},piso))}
+  const pos=C.posiciones||{};if(pn){hechos.add(pn);const Z=LUG.filter(x=>planoDe(x)===pn),pl=el("div",{class:"plano cp",style:"aspect-ratio:1/"+IMG[pn].r},el("img",{src:IMG[pn].src,alt:"Plano de "+pn,draggable:"false"}));
+   Z.forEach((x,k)=>{const A=PLANOS[pn][x.nombre]||[.08,(k+.1)/Z.length,.84,.8/Z.length],F=filasZ(x,Math.max(1,Math.round(A[2]*12)));F.forEach(([t,ids],f)=>ids.forEach((n,i)=>foco(t,n,pos["p"+n]||[(A[0]+A[2]*(i+.5)/ids.length)*100,(A[1]+A[3]*(f+.5)/F.length)*100],pl,"p"+n)))});
+   return M.append(el("div",{class:"sala"},...Z.map(cabZ),pl))}
+  const F=filasZ(z),pl=el("div",{class:"plano",style:"height:"+(F.length*44+6)+"px"});F.forEach(([t,ids],f)=>ids.forEach((n,i)=>foco(t,n,pos[n]||[(i+.5)/ids.length*100,(f+.5)/F.length*100],pl,n)));M.append(el("div",{class:"sala"},cabZ(z),pl))});
+ if(LUG.length)M.prepend(el("button",{class:"lim chi solo"+(moviendo?" pri":""),style:"margin-bottom:12px",onclick:()=>{if(moviendo)guarda({posiciones:C.posiciones||{}},"Posiciones guardadas.");moviendo=!moviendo;pMapa()}},moviendo?"Guardar posiciones":"Mover luces como están en el sitio"))}
 /* 1. luces */
 const luces=new Map();
 function pGrupos(){const c=$("#grupos");c.replaceChildren();luces.clear();pVistas();if(vista==="mapa"){pMapa();return cambioSel(true)}if(!C.grupos.length)c.append(el("p",{class:"nota"},"Aún no hay grupos. Conéctate y usa Ajustes → Traer del show."));
@@ -1747,9 +1805,9 @@ async function sondeo(){if(son)return;son=true;try{const r=await fetch("/api/est
 setInterval(()=>TOKEN&&sondeo(),700);
 function pidePin(){try{delete sessionStorage.adcpase}catch(e){}$("#entra").classList.add("ver");$("#pin").focus()}
 $("#fpin").onsubmit=async e=>{e.preventDefault();try{const x=await fetch("/api/entrar",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({pin:$("#pin").value})}),j=await x.json();if(!x.ok)throw Error(j.error);TOKEN=j.pase;try{sessionStorage.adcpase=TOKEN}catch(e){}$("#entra").classList.remove("ver");$("#pinmsg").textContent="";arranca()}catch(e){$("#pinmsg").textContent=e.message;$("#pin").value=""}};
-async function arranca(){carga((await api("leer")).config);await sondeo();ver("vivo")}
+async function arranca(){carga((await api("leer")).config);await sondeo();ver("vivo");leePlanos()}
 if(REM){document.body.classList.add("rem");try{TOKEN=sessionStorage.adcpase||""}catch(e){}TOKEN?arranca().catch(pidePin):pidePin()}
-REM||(async()=>{ver("ajustes");pPanel();pAire();try{const r=await api("leer");carga(r.config);$("#ip").value=r.config.ip||"";$("#usuario").value=r.config.usuario||"";await sondeo();if(E.estado==="conectado")ver("vivo")}catch(e){aviso(e.message)}})();
+REM||(async()=>{ver("ajustes");pPanel();pAire();try{const r=await api("leer");carga(r.config);$("#ip").value=r.config.ip||"";$("#usuario").value=r.config.usuario||"";await sondeo();leePlanos();if(E.estado==="conectado")ver("vivo")}catch(e){aviso(e.message)}})();
 </script></body></html>"""
 
 

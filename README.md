@@ -39,6 +39,10 @@ Video / Resolume: video 7010=Visuales
 
 Los tipos que digan láser piden confirmar antes de prender y nunca entran al modo automático.
 
+### Planos
+
+**Ajustes → Planos → Abrir carpeta** abre `~/ADC-DMX/planos`. Pon una imagen PNG o JPG por zona o piso, con el mismo nombre. Un `zonas.json` opcional indica en qué parte del plano va cada zona: `{"Plano": {"Zona": [x, y, ancho, alto]}}`, en fracciones de 0 a 1.
+
 ### iPad y celular
 
 **Ajustes → iPad y celular** abre un servidor en la red local (puerto 8766) protegido con PIN. Solo permite operar: no puede cambiar la conexión, los ajustes ni mandar comandos libres. La conexión no va cifrada; no la uses en redes de invitados.
@@ -56,7 +60,7 @@ Se actualiza `luces.py` (interfaz y conexión). Los cambios en la ventana nativa
 ## Publicar una versión
 
 1. Cambia `VERSION` en `luces.py` y súbelo a `main`.
-2. En GitHub, **Releases → Draft a new release**, crea la etiqueta `v5.0.1` (igual a `VERSION`) y publica.
+2. En GitHub, **Releases → Draft a new release**, crea la etiqueta `v5.1.1` (igual a `VERSION`) y publica.
 
 GitHub prueba, compila y adjunta los archivos en unos minutos.
 

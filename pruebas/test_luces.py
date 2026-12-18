@@ -251,6 +251,26 @@ class Pruebas(unittest.TestCase):
             pass
         self.api("remoto", {"activo": False})
 
+    def test_planos(self):
+        d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, "planos"))
+        with open(os.path.join(d, "planos", "Pista Nin\u0303os.png"), "wb") as f:
+            f.write(b"\x89PNG")
+        with open(os.path.join(d, "secreto.txt"), "w") as f:
+            f.write("no")
+        self.abrir(LUCES_INFORMES=d)
+        self.assertEqual(self.api("planos"), {"planos": {"Pista Niños": {}}})
+        def bajar(n, tok=None):
+            q = urllib.request.Request(self.url + "/api/plano/" + n, None, {"X-Luces": tok or self.token})
+            try:
+                return self.web.open(q).read()
+            except urllib.error.HTTPError as e:
+                e.close(); return e.code
+        self.assertEqual(bajar("Pista%20Ni%C3%B1os"), b"\x89PNG")
+        self.assertEqual(bajar("Pista%20Ni%C3%B1os", "malo"), 403)
+        for n in ("..%2Fsecreto", "..%2Fsecreto.txt", "..%2F..%2Fetc%2Fpasswd"):
+            self.assertEqual(bajar(n), 404)
+
     def test_pin_se_bloquea(self):
         self.abrir(LUCES_PUERTO_REMOTO="0")
         r = self.api("remoto", {"activo": True})["remoto"]
