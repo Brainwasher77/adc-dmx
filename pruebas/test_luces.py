@@ -124,7 +124,7 @@ class Pruebas(unittest.TestCase):
         self.abrir(); self.conectar()
         self.api("poner", {"grupos": [5, 6], "attr": "dim", "val": 40})
         self.api("poner", {"grupos": [5], "attr": "p4", "val": 2})
-        self.assertEqual(self.ma.recibido[:2], ["Group 5 + 6 At 40", "Group 5 At Preset 4.2"])
+        self.espera(lambda: self.ma.recibido[:2] == ["Group 5 + 6 At 40", "Group 5 At Preset 4.2"])
         self.api("bpm", {"bpm": 240})
         e = self.api("efecto", {"tipo": "recorrido", "grupos": [5, 6], "tiempos": 1, "min": 0, "max": 80})["escena"]["efectos"][0]
         self.espera(lambda: {"Group 5 At 80", "Group 6 At 80", "Group 5 At 0", "Group 6 At 0"} <= set(self.ma.recibido))
@@ -189,7 +189,7 @@ class Pruebas(unittest.TestCase):
     def test_lamparas_y_orden(self):
         self.abrir(); self.conectar()
         self.api("poner", {"grupos": [-201, -202, 5], "attr": "dim", "val": 70})
-        self.assertEqual(sorted(self.ma.recibido), ["Fixture 201 + 202 At 70", "Group 5 At 70"])
+        self.espera(lambda: sorted(self.ma.recibido) == ["Fixture 201 + 202 At 70", "Group 5 At 70"])
         self.api("poner", {"grupos": [-201], "attr": "dim", "val": 10})
         self.api("poner", {"grupos": [5], "attr": "dim", "val": 99})
         self.ma.recibido.clear()
