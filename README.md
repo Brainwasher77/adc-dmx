@@ -71,3 +71,9 @@ python3 luces.py                        # abre en el navegador
 python3 -m unittest discover pruebas    # grandMA2 simulado
 ./app/construir.sh                      # compila la app (Mac)
 ```
+
+## Novedades de la 5.2
+
+- Crear → **Acomodar luces**: se arrastran sobre el plano, también sin conexión con la consola. Se guardan solas.
+- El plano muestra el brillo y el color de lo que la app tiene al aire.
+- iPad y celular: código QR para entrar sin escribir el PIN.

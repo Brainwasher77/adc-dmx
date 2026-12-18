@@ -29,7 +29,7 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "5.1.0"
+VERSION = "5.2.0"
 REPO = "Brainwasher77/adc-dmx"
 PUERTO_WEB = int(os.environ.get("LUCES_PUERTO", "8765"))
 PUERTO_MA = 30000
@@ -1442,7 +1442,7 @@ h2{font-size:20px;margin:0;letter-spacing:-.01em}h3{font-size:14px;margin:0;font
 .des .fad{opacity:.4;pointer-events:none}
 details summary{cursor:pointer;font-weight:600;padding:8px 0;margin-bottom:8px}
 /* crear */
-.crear{display:grid;grid-template-columns:minmax(300px,1.25fr) minmax(320px,1.5fr) minmax(200px,.8fr);gap:16px;align-items:start}
+.crear{display:grid;grid-template-columns:minmax(320px,1.6fr) minmax(310px,1.3fr) minmax(190px,.7fr);gap:16px;align-items:start}
 .caja{background:var(--p);border-radius:16px;padding:16px}
 .caja>.cab{margin-bottom:14px}
 .zn{color:var(--s);font-size:13px;margin:14px 0 6px}
@@ -1496,19 +1496,39 @@ footer .fila{flex-wrap:nowrap}footer label{color:var(--s);white-space:nowrap}
 .sala{background:var(--f);border-radius:12px;padding:10px;margin-bottom:8px}.sala .fila{gap:5px;margin-bottom:8px}
 .sala .nz{background:none;padding:2px 4px;min-height:26px;font-weight:600;margin-right:auto}
 .plano{position:relative}
-.foco{position:absolute;width:36px;height:36px;min-height:0;padding:0;margin:-18px 0 0 -18px;border:2px solid #55505c;border-radius:50%;background:#111;overflow:hidden;font:600 11px var(--mono);color:#fff;touch-action:manipulation}
+.foco{position:absolute;width:36px;height:36px;min-height:0;padding:0;transform:translate(-50%,-50%);border:2px solid #6b6376;border-radius:50%;background:radial-gradient(circle at 50% 32%,#3a3443,#100d14 72%);overflow:hidden;font:600 11px var(--mono);color:#fff;touch-action:manipulation;box-shadow:0 2px 6px #000a;z-index:3}
+.foco:hover:not(:disabled){background:radial-gradient(circle at 50% 32%,#4b4357,#1a1620 72%)}
 .foco i{position:absolute;inset:0;opacity:0}.foco span{position:relative;text-shadow:0 0 3px #000,0 0 3px #000,0 0 2px #000}
-.foco.q{border-radius:6px}.foco.b{border-radius:6px;width:46px;height:24px;margin:-12px 0 0 -23px}.foco.v{border-radius:6px;width:70px;height:30px;margin:-15px 0 0 -35px;font-family:inherit}.foco.l{border-radius:10px 10px 50% 50%}
-.foco[aria-pressed=true]{border-color:var(--m);box-shadow:0 0 0 2px var(--m)}
-.plano img{display:block;width:100%;pointer-events:none;user-select:none;-webkit-user-select:none}
-.cp .foco{width:27px;height:27px;margin:-13px 0 0 -13px;font-size:9px;border-width:2px;border-color:#77717f}.cp .foco.b{width:34px;height:19px;margin:-9px 0 0 -17px}.cp .foco.v{width:60px;height:26px;margin:-13px 0 0 -30px}
-.grande{grid-template-columns:minmax(0,1fr) 330px!important}.grande>:first-child{grid-row:1/3}.grande .mapa{max-width:900px;margin:auto}.grande .cp .foco{width:38px;height:38px;margin:-19px 0 0 -19px;font-size:11px}.grande .cp .foco.b{width:50px;height:26px;margin:-13px 0 0 -25px}.grande .air{grid-column:auto!important}
-.mueve .foco{cursor:grab;touch-action:none;border-style:dashed}
+.foco.q{border-radius:7px}.foco.b{border-radius:6px;width:46px;height:24px}.foco.v{border-radius:8px;width:70px;height:30px;font-family:inherit}.foco.l{border-radius:10px 10px 50% 50%}
+.foco[aria-pressed=true]{border-color:#fff;box-shadow:0 0 0 3px var(--m),0 0 16px var(--m)}
+.foco:disabled{opacity:1;cursor:default}
+.plano img{display:block;width:100%;border-radius:14px;pointer-events:none;user-select:none;-webkit-user-select:none}
+.cp{container-type:inline-size;margin:auto;border-radius:14px;box-shadow:0 0 0 1px #3b3345,0 14px 34px #0008;user-select:none;-webkit-user-select:none}
+.uno .cp{max-width:max(300px,calc((100vh - 345px)/var(--r)))}.uno .cp+.fila{margin-top:14px}.mueve .fila{display:none!important}.mueve .sala{padding:0;background:none}
+.cp .foco{width:30px;height:30px;width:clamp(22px,5.4cqw,38px);height:clamp(22px,5.4cqw,38px);font-size:10px;font-size:clamp(8px,1.75cqw,12px);letter-spacing:-.04em}
+.cp .foco.b{width:38px;height:20px;width:clamp(30px,7.4cqw,54px);height:clamp(16px,3.7cqw,27px)}
+.halos{position:absolute;inset:0;overflow:hidden;border-radius:14px;pointer-events:none;mix-blend-mode:screen;z-index:2}
+.halo{position:absolute;width:38%;-webkit-mask:radial-gradient(closest-side,#000,transparent);mask:radial-gradient(closest-side,#000,transparent);aspect-ratio:1;transform:translate(-50%,-50%);opacity:0;border-radius:50%;background:radial-gradient(closest-side,var(--c,#f4f2f6),transparent);will-change:opacity}
+.halo.q{width:44%;background:radial-gradient(closest-side,var(--c,#f4f2f6) 4%,transparent 78%)}.halo.b{width:30%;aspect-ratio:2.2}.halo.h{width:20%;background:radial-gradient(closest-side,#fff 8%,var(--c,#f4f2f6) 26%,transparent)}
+.halo.l{width:46%;background:repeating-conic-gradient(from 0deg,var(--c,#ace775) 0 2deg,transparent 2deg 18deg)}
+.zp{position:absolute;border:1.5px solid #ace77566;border-radius:10px;background:#ace7750d;cursor:pointer;z-index:1;transition:background .15s,border-color .15s}
+.zp:hover{background:#ace7751f;border-color:var(--v)}.zp.si{border-color:var(--m);background:#c17fed24}
+.zp b{position:absolute;left:0;bottom:calc(100% + 4px);font:600 11px/1 -apple-system,sans-serif;color:var(--v);white-space:nowrap;text-shadow:0 0 4px #000,0 0 4px #000}.zp.ab b{bottom:auto;top:calc(100% + 4px)}.zp.der b{left:auto;right:0}.zp.si b{color:#e3c4fb}
+.pisos{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:12px}.pisos button{min-height:34px;padding:5px 10px;border-radius:17px;font-size:13px;display:flex;gap:7px;align-items:center}.pisos button[aria-pressed=true],.pisos button[aria-pressed=true]:hover:not(:disabled){background:var(--m);color:#1d1126;font-weight:600}
+.pisos i{width:7px;height:7px;border-radius:50%;background:var(--v);display:none}.pisos .hay i{display:block}.pisos [aria-pressed=true] i{background:#1d1126}
+.herr{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:12px}.herr label{color:var(--s);font-size:13px;display:flex;gap:6px;align-items:center}.herr input{min-height:0}.herr .nota{flex-basis:100%;margin:0;font-size:13px}
+.lazo{position:absolute;border:1.5px dashed var(--m);background:#c17fed22;border-radius:4px;z-index:5;pointer-events:none}
+.guia{position:absolute;background:var(--m);z-index:4;pointer-events:none;box-shadow:0 0 6px var(--m);display:none}.guia.x{width:1px;top:0;bottom:0}.guia.y{height:1px;left:0;right:0}
+.todos{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px;align-items:start}.todos .sala{margin:0}.todos .sala .chi,.todos .zp b,.todos .foco span{display:none}.todos .cp .foco{width:13px;height:13px;border-width:1.5px}.todos .cp .foco.b{width:18px;height:9px}.todos .nz{text-align:left}
+.grande{grid-template-columns:minmax(0,1fr) 330px!important}.grande>:first-child{grid-row:1/3}.grande .air{grid-column:auto!important}.grande #vistas{display:none!important}
+@media(max-width:900px){.grande{grid-template-columns:1fr!important}.grande>:first-child{grid-row:auto}}
+.mueve .foco{cursor:grab;touch-action:none}.mueve .foco:active{cursor:grabbing}.mueve .zp{cursor:crosshair}
 #alerta{display:none;background:#5a2320;border:1px solid var(--r);border-radius:12px;padding:10px 16px;margin-bottom:16px;align-items:center;gap:14px}#alerta.ver{display:flex}#alerta b{flex:1}
 #seguro{min-width:44px;padding:8px}#seguro svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;display:block;margin:auto}
 #gm.cerrado{cursor:not-allowed}#gm.cerrado div{background:#6d5580}
 .mom{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;align-items:center}.mom button[aria-pressed=true]{background:var(--m);color:#1d1126;font-weight:600}.mom select{min-height:32px;padding:4px 8px}.mom label{color:var(--s);margin-left:auto}.mom label+label{margin-left:0}
 textarea{width:100%;min-height:170px;background:var(--f);color:var(--t);border:1px solid var(--l);border-radius:10px;padding:10px 12px;font:13px/1.5 var(--mono);resize:vertical}
+.qr{width:210px;border-radius:14px;overflow:hidden}.qr svg{display:block}
 .pin{font:700 30px var(--mono);letter-spacing:.14em;color:var(--v)}
 #entra{position:fixed;inset:0;background:var(--f);z-index:20;display:none;place-items:center}#entra.ver{display:grid}#entra form{display:grid;gap:14px;width:min(320px,86vw);text-align:center}#entra input{font:600 28px var(--mono);text-align:center;letter-spacing:.2em}
 .rem .solo{display:none!important}
@@ -1553,7 +1573,7 @@ textarea{width:100%;min-height:170px;background:var(--f);color:var(--t);border:1
  <div class="caja"><h3>ADC-DMX <span id="ver" style="font-family:var(--mono);color:var(--v)"></span></h3><p class="nota">Las versiones nuevas se bajan solas y se aplican al volver a abrir la app.</p>
  <div class="fila"><button id="buscar">Buscar actualización</button><span id="actmsg" role="status" class="nota" style="margin:0"></span></div></div></div></div>
  <div class="aju">
- <div class="caja"><h3>Zonas y luces del lugar</h3><p class="nota">Una línea por zona. Así Crear muestra el mapa y los efectos van de lámpara en lámpara.</p><textarea id="lugar" spellcheck="false" aria-label="Zonas y luces" placeholder="Piso 1 / Pista: wash 201-206; beam 1-4; laser 401"></textarea><div class="fila" style="margin-top:10px"><button id="glugar" class="pri">Guardar zonas</button><span id="lugarmsg" role="status" class="nota" style="margin:0"></span></div><h3 style="margin:22px 0 6px">Planos</h3><p class="nota">Pon en la carpeta una imagen por zona o piso, con el mismo nombre. Se quedan en este Mac.</p><div class="fila"><button id="pcarp">Abrir carpeta</button><button id="pleer">Leer planos</button><span id="pmsg" role="status" class="nota" style="margin:0"></span></div></div>
+ <div class="caja"><h3>Zonas y luces del lugar</h3><p class="nota">Una línea por zona. Así Crear muestra el mapa y los efectos van de lámpara en lámpara.</p><textarea id="lugar" spellcheck="false" aria-label="Zonas y luces" placeholder="Piso 1 / Pista: wash 201-206; beam 1-4; laser 401"></textarea><div class="fila" style="margin-top:10px"><button id="glugar" class="pri">Guardar zonas</button><span id="lugarmsg" role="status" class="nota" style="margin:0"></span></div><h3 style="margin:22px 0 6px">Planos</h3><p class="nota">Pon en la carpeta una imagen por zona o piso, con el mismo nombre. Se quedan en este Mac.</p><div class="fila"><button id="pcarp">Ver la carpeta en Finder</button><button id="pleer">Leer planos</button><span id="pmsg" role="status" class="nota" style="margin:0"></span></div></div>
  <div><div class="caja" style="margin-bottom:16px"><h3>iPad y celular</h3><p class="nota">Para operar desde otro equipo en la misma red. Se apaga al cerrar la app.</p><div id="rem0"></div></div>
  <div class="caja" style="margin-bottom:16px"><h3>Copia del show</h3><p class="nota">Guarda el show con la fecha en el nombre. La consola sigue trabajando en esa copia y el archivo anterior queda como estaba.</p><button id="copia">Guardar copia</button></div>
  <div class="caja"><h3>Rapidez de los efectos</h3><p class="nota">Más rápido se ve más suave, pero exige más a la consola. Si se pone lenta, baja a Normal.</p><div class="seg" id="ritmo"></div></div></div></div>
@@ -1637,24 +1657,64 @@ function nombres(gs){const k={};gs.forEach(g=>{const n=g<0&&LAMP[-g]?LAMP[-g].ti
 /* mapa */
 let vista="mapa",moviendo=false;
 function pVistas(){const hay=LUG.length>0;if(!hay)vista="grupos";$("#vistas").style.display=hay?"":"none";$("#vistas").replaceChildren(...[["mapa","Mapa"],["grupos","Grupos del show"]].map(([k,n])=>el("button",{"aria-selected":vista===k,onclick:()=>{vista=k;sel.clear();pGrupos();pPanel()}},n)));$("#mapa").style.display=vista==="mapa"?"":"none";$("#grupos").style.display=vista==="grupos"?"":"none"}
-function alterna(ids){const t=ids.every(n=>sel.has(n));ids.forEach(n=>t?sel.delete(n):sel.add(n));$$(".foco").forEach(b=>b.setAttribute("aria-pressed",sel.has(+b.dataset.n)));cambioSel()}
+function alterna(ids){const t=ids.every(n=>sel.has(n));ids.forEach(n=>t?sel.delete(n):sel.add(n));marcaSel();cambioSel()}
 let PLANOS={},IMG={};
 async function leePlanos(aviso_){try{const h={headers:{"X-Luces":TOKEN}},x=await fetch("/api/planos",h);if(!x.ok)return;const P=(await x.json()).planos;Object.values(IMG).forEach(u=>URL.revokeObjectURL(u.src));IMG={};
   for(const n in P){const b=await(await fetch("/api/plano/"+encodeURIComponent(n),h)).blob(),i=new Image;i.src=URL.createObjectURL(b);try{await i.decode();IMG[n]={src:i.src,r:i.naturalHeight/i.naturalWidth}}catch(e){delete P[n]}}PLANOS=P;if(vista==="mapa")pMapa();const n=Object.keys(P);$("#pmsg").textContent=n.length?"Planos: "+n.join(", ")+".":aviso_?"No encontré imágenes en la carpeta.":""}catch(e){}}
 $("#pcarp").onclick=()=>api("carpeta").catch(e=>aviso(e.message));$("#pleer").onclick=()=>leePlanos(true);
 $("#amplia").onclick=()=>{const g=$(".crear").classList.toggle("grande");$("#amplia").textContent=g?"Reducir":"Ampliar"};
 const planoDe=z=>Object.keys(PLANOS).find(p=>PLANOS[p][z.nombre])||(PLANOS[z.nombre]&&z.nombre)||(PLANOS[z.piso]&&z.piso)||"";
-function foco(t,n,p,pl,guardaK){const luz=el("i"),cl=/atomic|strike|strobe/i.test(t.tipo)?" q":/barra/i.test(t.tipo)?" b":/video/i.test(t.tipo)?" v":/l[aá]ser/i.test(t.tipo)?" l":"";luces.set(-n,luz);
- const b=el("button",{class:"foco"+cl,"data-n":-n,title:nomG(-n),"aria-label":nomG(-n),"aria-pressed":sel.has(-n),style:`left:${p[0]}%;top:${p[1]}%`},luz,el("span",{},LAMP[n].nombre||n));
- b.onclick=()=>{if(!moviendo)alterna([-n])};b.onpointerdown=e=>{if(moviendo)b.setPointerCapture(e.pointerId)};b.onpointermove=e=>{if(!moviendo||!b.hasPointerCapture(e.pointerId))return;const r=pl.getBoundingClientRect(),q=[Math.max(3,Math.min(97,(e.clientX-r.left)/r.width*100)),Math.max(3,Math.min(97,(e.clientY-r.top)/r.height*100))].map(x=>Math.round(x*10)/10);b.style.left=q[0]+"%";b.style.top=q[1]+"%";(C.posiciones=C.posiciones||{})[guardaK]=q};pl.append(b)}
+/* acomodar luces: se arrastran, se alinean solas y quedan guardadas al soltarlas */
+let yaGrande=false,piso="",pasos=[],probar=false,probada=null;const halos=new Map(),R1=x=>Math.round(x*100)/100,tope=x=>Math.max(1.5,Math.min(98.5,x));
+const claseL=t=>/atomic|strike|strobe/i.test(t)?" q":/barra/i.test(t)?" b":/video/i.test(t)?" v":/l[aá]ser/i.test(t)?" l":"";
+function marcaSel(){$$(".foco").forEach(b=>b.setAttribute("aria-pressed",sel.has(+b.dataset.n)));$$(".zp").forEach(z=>z.classList.toggle("si",z._ids.length>0&&z._ids.every(n=>sel.has(n))))}
+function ponSel(ids){sel.clear();ids.forEach(n=>sel.add(n));marcaSel();cambioSel()}
+const copiaPos=()=>JSON.stringify(C.posiciones||{});
+function apunta(antes){if(antes===copiaPos())return;pasos.push(antes);if(pasos.length>60)pasos.shift();const b=$("#desh");if(b)b.disabled=false;api("config",{posiciones:C.posiciones}).catch(e=>aviso("No se guardó la posición. "+e.message))}
+const lee=b=>[parseFloat(b.style.left),parseFloat(b.style.top)];
+function pon(b,x,y){x=R1(tope(x));y=R1(tope(y));b.style.left=x+"%";b.style.top=y+"%";const h=halos.get(+b.dataset.n);if(h){h.style.left=x+"%";h.style.top=y+"%"}(C.posiciones=C.posiciones||{})[b._k]=[x,y]}
+function prueba(n){if(!probar||E.estado!=="conectado"||n>=0||NOLUZ.test(LAMP[-n].tipo)||suyo(n,"dim")!=null||S.efectos.some(e=>e.grupos.includes(n)))return;probada=n;orden("poner",{grupos:[n],attr:"dim",val:100})}
+function finPrueba(){if(probada==null)return;const n=probada;probada=null;orden("soltar",{grupos:[n]})}addEventListener("blur",finPrueba);
+function foco(t,n,p,pl,guardaK,H){const luz=el("i"),cl=claseL(t.tipo);luces.set(-n,luz);
+ if(H){const h=el("div",{class:"halo"+(cl||(/beam/i.test(t.tipo)?" h":"")),style:`left:${p[0]}%;top:${p[1]}%`});halos.set(-n,h);H.append(h)}
+ const b=el("button",{class:"foco"+cl,"data-n":-n,title:nomG(-n),"aria-label":nomG(-n),"aria-pressed":sel.has(-n),style:`left:${p[0]}%;top:${p[1]}%`},luz,el("span",{},LAMP[n].nombre||n));b._k=guardaK;let a=null;
+ b.onclick=()=>{if(!moviendo)alterna([-n])};
+ b.onpointerdown=e=>{if(!moviendo||e.button)return;b.setPointerCapture(e.pointerId);const mas=e.shiftKey||e.metaKey,ya=sel.has(-n);if(!ya)ponSel(mas?[...sel,-n]:[-n]);
+  const bs=[...pl.querySelectorAll(".foco")],m=bs.filter(x=>sel.has(+x.dataset.n));a={x:e.clientX,y:e.clientY,antes:copiaPos(),m:m.map(x=>[x,...lee(x)]),o:bs.filter(x=>!m.includes(x)).map(lee),yo:lee(b),mas,ya,movio:false};prueba(-n)};
+ b.onpointermove=e=>{if(!a||!b.hasPointerCapture(e.pointerId))return;const r=pl.getBoundingClientRect();let dx=(e.clientX-a.x)/r.width*100,dy=(e.clientY-a.y)/r.height*100;if(!a.movio&&Math.hypot(e.clientX-a.x,e.clientY-a.y)<4)return;a.movio=true;
+  let gx=null,gy=null;if(!e.altKey){const ix=7/r.width*100,iy=7/r.height*100;let mx=ix,my=iy;a.o.forEach(([x,y])=>{const u=Math.abs(a.yo[0]+dx-x),v=Math.abs(a.yo[1]+dy-y);if(u<mx){mx=u;gx=x}if(v<my){my=v;gy=y}});if(gx!=null)dx=gx-a.yo[0];if(gy!=null)dy=gy-a.yo[1]}
+  const xs=a.m.map(q=>q[1]),ys=a.m.map(q=>q[2]);dx=Math.max(1.5-Math.min(...xs),Math.min(98.5-Math.max(...xs),dx));dy=Math.max(1.5-Math.min(...ys),Math.min(98.5-Math.max(...ys),dy));a.m.forEach(([q,x,y])=>pon(q,x+dx,y+dy));guia(pl,gx,gy)};
+ const fin=e=>{if(!a)return;const q=a;a=null;finPrueba();guia(pl);if(e.type==="pointercancel"){C.posiciones=JSON.parse(q.antes);return pMapa()}if(q.movio)return apunta(q.antes);if(q.ya)ponSel(q.mas?[...sel].filter(x=>x!==-n):[-n])};b.onpointerup=b.onpointercancel=fin;
+ b.onkeydown=e=>{const d={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key];if(!moviendo||!d)return;e.preventDefault();if(!sel.has(-n))ponSel([-n]);const antes=copiaPos(),k=e.shiftKey?2:.4;[...pl.querySelectorAll(".foco")].filter(x=>sel.has(+x.dataset.n)).forEach(x=>{const q=lee(x);pon(x,q[0]+d[0]*k,q[1]+d[1]*k)});apunta(antes)};pl.append(b)}
+function guia(pl,x,y){pl.querySelectorAll(".guia").forEach(g=>{const v=g.classList.contains("x")?x:y;g.style.display=v==null?"none":"block";if(v!=null)g.style[g.classList.contains("x")?"left":"top"]=v+"%"})}
+/* recuadro de selección sobre el plano; un toque en una zona la elige completa */
+function lazo(pl){pl.onpointerdown=e=>{if(e.button||e.target.closest(".foco")||e.pointerType!=="mouse"&&!moviendo)return;const r=pl.getBoundingClientRect(),x0=e.clientX,y0=e.clientY,mas=e.shiftKey||e.metaKey,z=e.target.closest(".zp");let L=null;pl.setPointerCapture(e.pointerId);
+  pl.onpointermove=m=>{if(!L&&Math.hypot(m.clientX-x0,m.clientY-y0)<5)return;if(!L)pl.append(L=el("div",{class:"lazo"}));const a=Math.min(x0,m.clientX)-r.left,b=Math.min(y0,m.clientY)-r.top;Object.assign(L.style,{left:a+"px",top:b+"px",width:Math.abs(m.clientX-x0)+"px",height:Math.abs(m.clientY-y0)+"px"})};
+  pl.onpointerup=pl.onpointercancel=u=>{pl.onpointermove=pl.onpointerup=pl.onpointercancel=null;if(L){const q=L.getBoundingClientRect();L.remove();if(u.type==="pointerup"){const d=[...pl.querySelectorAll(".foco")].filter(b=>{const f=b.getBoundingClientRect(),x=f.left+f.width/2,y=f.top+f.height/2;return x>=q.left&&x<=q.right&&y>=q.top&&y<=q.bottom}).map(b=>+b.dataset.n).filter(n=>moviendo||!esLaser(n));ponSel(mas?[...sel,...d]:d)}}
+   else if(u.type==="pointerup"){if(moviendo)ponSel([]);else if(z)alterna(z._ids)}}}}
+function enPlano(){const pl=$(".cp");return pl?[...pl.querySelectorAll(".foco")].filter(b=>sel.has(+b.dataset.n)):[]}
+function ordena(reparte){const b=enPlano(),r=$(".cp")&&$(".cp").getBoundingClientRect();if(b.length<(reparte?3:2))return aviso(reparte?"Elige tres luces o más para repartirlas.":"Elige dos luces o más para ponerlas en fila.",true);const antes=copiaPos(),P=b.map(x=>[x,...lee(x)]),an=k=>Math.max(...P.map(q=>q[k]))-Math.min(...P.map(q=>q[k])),hor=an(1)*r.width>=an(2)*r.height;
+ if(reparte){const k=hor?1:2;P.sort((x,y)=>x[k]-y[k]);const a=P[0][k],d=(P[P.length-1][k]-a)/(P.length-1);P.forEach((q,i)=>pon(q[0],hor?a+d*i:q[1],hor?q[2]:a+d*i))}
+ else{const k=hor?2:1,m=P.reduce((t,q)=>t+q[k],0)/P.length;P.forEach(q=>pon(q[0],hor?q[1]:m,hor?m:q[2]))}apunta(antes)}
+function herramientas(){if(!moviendo)return el("div",{class:"herr solo"},el("button",{class:"chi",onclick:()=>{moviendo=true;yaGrande=$(".crear").classList.contains("grande");if(piso==="*"||!planos().includes(piso))piso=planos()[0]||"";$(".crear").classList.add("grande");$("#amplia").textContent="Reducir";pMapa()}},"Acomodar luces"));
+ const k=el("input",{type:"checkbox",onchange:()=>{probar=k.checked}});k.checked=probar;
+ return el("div",{class:"herr solo"},el("button",{class:"chi pri",onclick:()=>{moviendo=false;finPrueba();if(!yaGrande){$(".crear").classList.remove("grande");$("#amplia").textContent="Ampliar"}pMapa()}},"Listo"),el("button",{class:"chi",id:"desh",onclick:()=>{if(!pasos.length)return;C.posiciones=JSON.parse(pasos.pop());api("config",{posiciones:C.posiciones}).catch(e=>aviso(e.message));pMapa()}},"Deshacer"),el("button",{class:"chi",onclick:()=>ordena(false)},"Poner en fila"),el("button",{class:"chi",onclick:()=>ordena(true)},"Repartir igual"),
+  el("button",{class:"chi lim",onclick:()=>{const a=copiaPos();$$(".cp .foco").forEach(b=>{if(C.posiciones)delete C.posiciones[b._k]});apunta(a);pMapa()}},"Empezar de cero"),el("label",{title:"Al oprimir una luz en el plano, se prende la de verdad hasta que la sueltes"},k,"Prender la luz que toco"),
+  el("p",{class:"nota"},E.demo?"Estás en demo: lo que muevas aquí no se guarda al salir.":"Arrastra cada luz a su sitio; se guarda sola. Para mover varias, enciérralas con el mouse."))}
+const planos=()=>[...new Set(LUG.map(planoDe).filter(Boolean))];
 const cabZ=z=>el("div",{class:"fila"},el("button",{class:"nz",title:"Elegir toda la zona, sin láser ni video",onclick:()=>alterna(idsZ(z,t=>!NOLUZ.test(t)).length?idsZ(z,t=>!NOLUZ.test(t)):idsZ(z))},z.nombre),...z.tipos.map(t=>el("button",{class:"chi",onclick:()=>alterna(t.ids.map(n=>-n))},t.ids.length+" "+t.tipo)));
 function filasZ(z,por){const F=[];z.tipos.forEach(t=>{const m=por||(/video/i.test(t.tipo)?3:/barra/i.test(t.tipo)?5:7);for(let i=0;i<t.ids.length;i+=m)F.push([t,t.ids.slice(i,i+m)])});return F}
-function pMapa(){const M=$("#mapa"),hechos=new Set();M.replaceChildren();M.classList.toggle("mueve",moviendo);let piso=null;LUG.forEach(z=>{const pn=planoDe(z);if(pn&&hechos.has(pn))return;if(z.piso!==piso){piso=z.piso;if(piso)M.append(el("h4",{},piso))}
-  const pos=C.posiciones||{};if(pn){hechos.add(pn);const Z=LUG.filter(x=>planoDe(x)===pn),pl=el("div",{class:"plano cp",style:"aspect-ratio:1/"+IMG[pn].r},el("img",{src:IMG[pn].src,alt:"Plano de "+pn,draggable:"false"}));
-   Z.forEach((x,k)=>{const A=PLANOS[pn][x.nombre]||[.08,(k+.1)/Z.length,.84,.8/Z.length],F=filasZ(x,Math.max(1,Math.round(A[2]*12)));F.forEach(([t,ids],f)=>ids.forEach((n,i)=>foco(t,n,pos["p"+n]||[(A[0]+A[2]*(i+.5)/ids.length)*100,(A[1]+A[3]*(f+.5)/F.length)*100],pl,"p"+n)))});
-   return M.append(el("div",{class:"sala"},...Z.map(cabZ),pl))}
-  const F=filasZ(z),pl=el("div",{class:"plano",style:"height:"+(F.length*44+6)+"px"});F.forEach(([t,ids],f)=>ids.forEach((n,i)=>foco(t,n,pos[n]||[(i+.5)/ids.length*100,(f+.5)/F.length*100],pl,n)));M.append(el("div",{class:"sala"},cabZ(z),pl))});
- if(LUG.length)M.prepend(el("button",{class:"lim chi solo"+(moviendo?" pri":""),style:"margin-bottom:12px",onclick:()=>{if(moviendo)guarda({posiciones:C.posiciones||{}},"Posiciones guardadas.");moviendo=!moviendo;pMapa()}},moviendo?"Guardar posiciones":"Mover luces como están en el sitio"))}
+function pMapa(){const M=$("#mapa"),PL=planos(),sueltas=LUG.filter(z=>!planoDe(z)),pos=C.posiciones||{};M.replaceChildren();luces.clear();halos.clear();if(!LUG.length)return;
+ if(PL.length){if(piso!=="*"&&piso!=="-"&&!PL.includes(piso)||piso==="-"&&!sueltas.length)piso=PL[0];const idsDe=p=>LUG.filter(z=>p==="-"?!planoDe(z):planoDe(z)===p).flatMap(z=>idsZ(z));
+  M.append(el("div",{class:"pisos"},...[...PL.map(p=>[p,p]),...(sueltas.length?[["-",sueltas.length===1?sueltas[0].nombre:"Sin plano"]]:[]),["*","Todo"]].map(([k,n])=>{const b=el("button",{"aria-pressed":piso===k,onclick:()=>{piso=k;if(k==="*")moviendo=false;pMapa()}},el("i"),n);b._ids=k==="*"?[]:idsDe(k);return b})))}else piso="";
+ M.classList.toggle("mueve",moviendo);M.classList.toggle("uno",piso!=="*");M.append(herramientas());const D=piso==="*"?el("div",{class:"todos"}):M;if(D!==M)M.append(D);
+ (piso==="*"?PL:PL.filter(p=>p===piso)).forEach(pn=>{const Z=LUG.filter(x=>planoDe(x)===pn),H=el("div",{class:"halos"}),pl=el("div",{class:"plano cp",style:`--r:${IMG[pn].r};aspect-ratio:1/${IMG[pn].r}`},el("img",{src:IMG[pn].src,alt:"Plano de "+pn,draggable:"false"}));
+  Z.forEach(x=>{const A=PLANOS[pn][x.nombre];if(!A)return;const d=el("div",{class:"zp"+(A[1]<.05?" ab":"")+(A[0]>.6?" der":""),title:"Elegir toda la zona, sin láser",style:`left:${A[0]*100}%;top:${A[1]*100}%;width:${A[2]*100}%;height:${A[3]*100}%`},el("b",{},x.nombre));d._ids=idsZ(x,t=>!NOLUZ.test(t));pl.append(d)});
+  pl.append(H,el("div",{class:"guia x"}),el("div",{class:"guia y"}));
+  Z.forEach((x,k)=>{const A=PLANOS[pn][x.nombre]||[.08,(k+.1)/Z.length,.84,.8/Z.length],F=filasZ(x,Math.max(1,Math.round(A[2]*12)));F.forEach(([t,ids],f)=>ids.forEach((n,i)=>foco(t,n,pos["p"+n]||[(A[0]+A[2]*(i+.5)/ids.length)*100,(A[1]+A[3]*(f+.5)/F.length)*100],pl,"p"+n,H)))});lazo(pl);
+  D.append(el("div",{class:"sala"},...(piso==="*"?[el("button",{class:"nz",onclick:()=>{piso=pn;pMapa()}},pn)]:[]),pl,...(piso==="*"?[]:Z.map(cabZ))))});
+ if(!PL.length||piso==="-")sueltas.forEach(z=>{const F=filasZ(z),pl=el("div",{class:"plano",style:"height:"+(F.length*44+6)+"px"});F.forEach(([t,ids],f)=>ids.forEach((n,i)=>foco(t,n,pos[n]||[(i+.5)/ids.length*100,(f+.5)/F.length*100],pl,n)));M.append(el("div",{class:"sala"},cabZ(z),pl))});
+ const d=$("#desh");if(d)d.disabled=!pasos.length;marcaSel();estados()}
 /* 1. luces */
 const luces=new Map();
 function pGrupos(){const c=$("#grupos");c.replaceChildren();luces.clear();pVistas();if(vista==="mapa"){pMapa();return cambioSel(true)}if(!C.grupos.length)c.append(el("p",{class:"nota"},"Aún no hay grupos. Conéctate y usa Ajustes → Traer del show."));
@@ -1768,7 +1828,18 @@ function pLuces(){$("#lword").style.display=INF?"":"none";if(!INF)return;const L
 $("#glugar").onclick=async()=>{const q=leeLugar($("#lugar").value),o=$("#lugarmsg");if(q.mal.length)return o.textContent="Revisa la línea "+q.mal.join(", ")+". Puede ser el formato o una luz repetida.";$("#lugar").blur();vista="mapa";try{carga((await api("config",{lugar:$("#lugar").value})).config);o.textContent=q.Z.length?q.Z.length+" zonas y "+Object.keys(q.M).length+" luces. Míralas en Crear.":"Sin zonas."}catch(e){o.textContent=e.message}};
 $("#copia").onclick=async()=>{if(!confirm("La consola va a guardar el show con un nombre nuevo y a seguir trabajando en esa copia.\n\n¿Guardar copia?"))return;try{const r=await api("copia");aviso("Comando enviado. El show debe llamarse ahora «"+r.nombre+"»: compruébalo en la consola.",true)}catch(e){aviso(e.message)}};
 function pRitmo(){$("#ritmo").replaceChildren(...[[50,"Normal"],[100,"Alta"],[200,"Máxima"]].map(([v,n])=>el("button",{"aria-pressed":(C.ritmo||50)===v,onclick:async()=>{try{C=(await api("config",{ritmo:v})).config;pRitmo()}catch(e){aviso(e.message)}}},n)))}
-let firmaR="";function pRemoto(r){const f=JSON.stringify(r);if(REM||!r||f===firmaR)return;firmaR=f;$("#rem0").replaceChildren(...(r.activo?[el("p",{style:"margin:0 0 6px"},"Abre en el iPad o celular: ",el("code",{},r.url)),el("div",{class:"pin"},r.pin),el("p",{class:"nota"},"La conexión no va cifrada: úsala solo en la red del trabajo, nunca en la de invitados.")]:[]),el("button",{onclick:async()=>{try{pRemoto((await api("remoto",{activo:!r.activo})).remoto)}catch(e){aviso(e.message)}}},r.activo?"Apagar acceso":"Permitir acceso"))}
+/* código QR, versión 3 con corrección M: caben 42 letras */
+function qr(t){const N=29,d=[...new TextEncoder().encode(t)];if(d.length>42)return null;let bits="0100"+d.length.toString(2).padStart(8,"0")+d.map(x=>x.toString(2).padStart(8,"0")).join("");bits+="0".repeat(Math.min(4,352-bits.length));bits+="0".repeat(-bits.length&7);const W=bits.match(/.{8}/g).map(x=>parseInt(x,2));for(let i=0;W.length<44;i++)W.push(i%2?17:236);
+ const mul=(a,b)=>{let z=0;for(let i=7;i>=0;i--){z=z<<1^(z>>7)*285;z^=(b>>i&1)*a}return z},gen=Array(26).fill(0);gen[25]=1;let raiz=1;for(let i=0;i<26;i++){for(let j=0;j<26;j++){gen[j]=mul(gen[j],raiz);if(j<25)gen[j]^=gen[j+1]}raiz=mul(raiz,2)}const R=Array(26).fill(0);W.forEach(b=>{const f=b^R.shift();R.push(0);gen.forEach((c,i)=>R[i]^=mul(c,f))});const T=[...W,...R];
+ const M=[...Array(N)].map(()=>Array(N).fill(false)),F=M.map(x=>x.slice()),pon=(x,y,v)=>{if(x>=0&&y>=0&&x<N&&y<N){M[y][x]=!!v;F[y][x]=true}};for(let i=0;i<N;i++){pon(6,i,i%2===0);pon(i,6,i%2===0)}
+ [[3,3],[N-4,3],[3,N-4]].forEach(([a,b])=>{for(let y=-4;y<5;y++)for(let x=-4;x<5;x++){const k=Math.max(Math.abs(x),Math.abs(y));pon(a+x,b+y,k!==2&&k!==4)}});for(let y=-2;y<3;y++)for(let x=-2;x<3;x++)pon(22+x,22+y,Math.max(Math.abs(x),Math.abs(y))!==1);
+ const formato=m=>{let e=m;for(let i=0;i<10;i++)e=e<<1^(e>>9)*1335;const b=(m<<10|e)^21522,g=i=>b>>i&1;for(let i=0;i<6;i++)pon(8,i,g(i));pon(8,7,g(6));pon(8,8,g(7));pon(7,8,g(8));for(let i=9;i<15;i++)pon(14-i,8,g(i));for(let i=0;i<8;i++)pon(N-1-i,8,g(i));for(let i=8;i<15;i++)pon(8,N-15+i,g(i));pon(8,N-8,1)};formato(0);
+ let i=0;for(let c=N-1;c>=1;c-=2){if(c===6)c=5;for(let v=0;v<N;v++)for(let j=0;j<2;j++){const x=c-j,y=(c+1&2)===0?N-1-v:v;if(!F[y][x]){if(i<T.length*8)M[y][x]=!!(T[i>>3]>>(7-(i&7))&1);i++}}}
+ const X=[(x,y)=>(x+y)%2,(x,y)=>y%2,(x,y)=>x%3,(x,y)=>(x+y)%3,(x,y)=>((x/3|0)+(y/2|0))%2,(x,y)=>x*y%2+x*y%3,(x,y)=>(x*y%2+x*y%3)%2,(x,y)=>((x+y)%2+x*y%3)%2],masc=m=>{for(let y=0;y<N;y++)for(let x=0;x<N;x++)if(!F[y][x]&&X[m](x,y)===0)M[y][x]=!M[y][x]};
+ const pena=()=>{let z=0,n=0;const L=[...M,...M.map((_,x)=>M.map(f=>f[x]))].map(f=>f.map(v=>+v).join(""));L.forEach(f=>{(f.match(/0{5,}|1{5,}/g)||[]).forEach(q=>z+=q.length-2);for(let k=0;k<N-10;k++){const q=f.substr(k,11);if(q==="10111010000"||q==="00001011101")z+=40}});for(let y=0;y<N;y++)for(let x=0;x<N;x++){n+=M[y][x];if(x&&y&&M[y][x]===M[y-1][x]&&M[y][x]===M[y][x-1]&&M[y][x]===M[y-1][x-1])z+=3}return z+10*Math.floor(Math.abs(n*20-N*N*10)/(N*N))};
+ let mejor=0,min=1e9;for(let m=0;m<8;m++){masc(m);formato(m);const z=pena();if(z<min){min=z;mejor=m}masc(m)}masc(mejor);formato(mejor);let p="";M.forEach((f,y)=>f.forEach((v,x)=>{if(v)p+=`M${x+4} ${y+4}h1v1h-1z`}));
+ const q=el("div",{class:"qr",role:"img","aria-label":"Código QR para entrar desde el iPad o celular"});q.innerHTML=`<svg viewBox="0 0 37 37" shape-rendering="crispEdges"><path fill="#fff" d="M0 0h37v37H0z"/><path fill="#111" d="${p}"/></svg>`;return q}
+let firmaR="";function pRemoto(r){const f=JSON.stringify(r);if(REM||!r||f===firmaR)return;firmaR=f;$("#rem0").replaceChildren(...(r.activo&&/127\.0\.0\.1/.test(r.url)?[el("p",{class:"nota"},"Este Mac no está en ninguna red. Conéctalo al WiFi o al cable del trabajo.")]:r.activo?[el("p",{style:"margin:0 0 10px"},"Escanea con la cámara y entras directo. El otro equipo debe estar en la misma red que este Mac."),qr(r.url+"/#"+r.pin)||"",el("p",{style:"margin:12px 0 6px"},"O abre ",el("code",{},r.url)," y escribe el PIN:"),el("div",{class:"pin"},r.pin),el("p",{class:"nota"},"Quien vea el código puede manejar las luces: no lo dejes a la vista. La conexión no va cifrada: úsala solo en la red del trabajo, nunca en la de invitados.")]:[]),el("button",{onclick:async()=>{try{pRemoto((await api("remoto",{activo:!r.activo})).remoto)}catch(e){aviso(e.message)}}},r.activo?"Apagar acceso":"Permitir acceso"))}
 /* MIDI: lo alimenta la ventana de la app */
 let mdev=null,apr=null;window.midiListo=d=>{mdev=d;pMidi()};
 const DEST=()=>[["tap","Marcar tempo"],["soltar","Soltar todo"],["auto","Parar automático"],...LUG.filter(z=>idsZ(z,t=>!NOLUZ.test(t)).length).map(z=>["zona:"+z.nombre,"Intensidad de "+z.nombre+" (fader)"]),...C.looks.map(l=>["look:"+l.id,"Look "+l.nombre]),...C.favoritos.map(f=>["fav:"+f.nombre,"Botón "+f.nombre])];
@@ -1793,10 +1864,11 @@ addEventListener("keydown",e=>{if(e.key.toLowerCase()==="t"&&!e.repeat&&!e.metaK
 const quieto=matchMedia("(prefers-reduced-motion:reduce)");let cuadro=0;
 function anima(){requestAnimationFrame(anima);if(++cuadro%2)return;const p=pos(),fr=p-Math.floor(p);$("#luzb").style.opacity=quieto.matches?.5:Math.max(.15,1-fr*1.5);if(!$("#crear").classList.contains("ver"))return;
  const D={},K={};S.base.forEach(([g,a,v])=>{if(a==="dim")D[g]=v;if(a==="p4")K[g]=v});S.efectos.forEach(e=>{const v=valores(e,e.grupos.length,p,S.bpm);e.grupos.forEach((g,i)=>(ESC.includes(e.tipo)?K:D)[g]=v[i])});
- luces.forEach((b,g)=>{b.style.opacity=D[g]!=null?D[g]/100:K[g]!=null?1:0;b.style.background=K[g]!=null?cssP(K[g]):"#f4f2f6"});
+ luces.forEach((b,g)=>{const o=D[g]!=null?D[g]/100:K[g]!=null?1:0,c=K[g]!=null?cssP(K[g]):esLaser(g)?"#ace775":"#f4f2f6",h=halos.get(g),f=o.toFixed(2)+c;if(b._f===f)return;b._f=f;b.style.opacity=o;b.style.background=c;if(h){h.style.opacity=o;h.style.setProperty("--c",c)}});
+ if(cuadro%20===0)$$(".pisos button").forEach(b=>b.classList.toggle("hay",b._ids.some(n=>D[n]!=null?D[n]>0:K[n]!=null)));
  if(tab==="fx"&&!quieto.matches)prev.forEach(([t,is])=>{const v=valores({tipo:t,tiempos:t==="respirar"||t==="ola"?4:1,min:8,max:100,...DEMO},5,p,S.bpm);is.forEach((x,i)=>{if(ESC.includes(t))x.style.background=CDEMO[v[i]];else x.style.opacity=v[i]/100})})}
 anima();
-let son=false;function estados(){const c=E.estado==="conectado";document.body.classList.toggle("des",!c);$$("#vivo button,#crear button,#fcmd button,#tap,#negro,#soltar2,#seguro,#copia").forEach(b=>{if(!["edl"].includes(b.id)&&!b.closest("#tabs,#vistas"))b.disabled=!c&&!(b.closest("#looks")&&edl)});$("#bimp").disabled=!c||leyendo;if($("#lleer").textContent!=="Leyendo…")$("#lleer").disabled=!c}
+let son=false;function estados(){const c=E.estado==="conectado";document.body.classList.toggle("des",!c);$$("#vivo button,#crear button,#fcmd button,#tap,#negro,#soltar2,#seguro,#copia").forEach(b=>{if(!["edl"].includes(b.id)&&!b.closest("#tabs,#vistas,#mapa")&&!["amplia","quitar"].includes(b.id))b.disabled=!c&&!(b.closest("#looks")&&edl)});$("#bimp").disabled=!c||leyendo;if($("#lleer").textContent!=="Leyendo…")$("#lleer").disabled=!c}
 async function sondeo(){if(son)return;son=true;try{const r=await fetch("/api/estado?desde="+ult,{headers:{"X-Luces":TOKEN}});if(r.status===403)return REM?pidePin():location.reload();E=await r.json();escena(E.escena);pRemoto(E.remoto);alerta();
  const L=$("#log"),abajo=L.scrollHeight-L.scrollTop-L.clientHeight<40;E.log.forEach(l=>{if(l.n<=ult)return;ult=l.n;L.append(el("div",{class:l.t},(l.t==="yo"?"> ":"")+l.x))});while(L.childElementCount>500)L.firstChild.remove();if(abajo)L.scrollTop=L.scrollHeight}
  catch(e){E={estado:"caido"}}finally{son=false}
@@ -1806,7 +1878,7 @@ setInterval(()=>TOKEN&&sondeo(),700);
 function pidePin(){try{delete sessionStorage.adcpase}catch(e){}$("#entra").classList.add("ver");$("#pin").focus()}
 $("#fpin").onsubmit=async e=>{e.preventDefault();try{const x=await fetch("/api/entrar",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({pin:$("#pin").value})}),j=await x.json();if(!x.ok)throw Error(j.error);TOKEN=j.pase;try{sessionStorage.adcpase=TOKEN}catch(e){}$("#entra").classList.remove("ver");$("#pinmsg").textContent="";arranca()}catch(e){$("#pinmsg").textContent=e.message;$("#pin").value=""}};
 async function arranca(){carga((await api("leer")).config);await sondeo();ver("vivo");leePlanos()}
-if(REM){document.body.classList.add("rem");try{TOKEN=sessionStorage.adcpase||""}catch(e){}TOKEN?arranca().catch(pidePin):pidePin()}
+if(REM){document.body.classList.add("rem");const pq=/^#(\d{6})$/.exec(location.hash);if(pq)history.replaceState(null,"",location.pathname);try{TOKEN=sessionStorage.adcpase||""}catch(e){}if(pq){pidePin();$("#pin").value=pq[1];$("#fpin").requestSubmit()}else TOKEN?arranca().catch(pidePin):pidePin()}
 REM||(async()=>{ver("ajustes");pPanel();pAire();try{const r=await api("leer");carga(r.config);$("#ip").value=r.config.ip||"";$("#usuario").value=r.config.usuario||"";await sondeo();leePlanos();if(E.estado==="conectado")ver("vivo")}catch(e){aviso(e.message)}})();
 </script></body></html>"""
 
