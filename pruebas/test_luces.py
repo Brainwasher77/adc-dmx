@@ -168,6 +168,24 @@ class Pruebas(unittest.TestCase):
         time.sleep(1); self.ma.recibido.clear()
         self.espera(lambda: "Group 7 At Preset 4.4" in self.ma.recibido and "Group 5 At Preset 4.1" in self.ma.recibido, 12)
 
+    def test_informe_de_luces(self):
+        d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d, True)
+        self.abrir(LUCES_INFORMES=d, PATH="/nada")
+        self.api("conectar", {"demo": True})
+        inf = self.api("luces", {})["informe"]
+        self.assertEqual(len(inf["luces"]), 9)
+        self.assertEqual(inf["luces"][0]["dirs"], [[1, 1]])
+        self.assertEqual([x["id"] for x in inf["luces"] if not x["dirs"]], [4])
+        av = " ".join(inf["avisos"])
+        self.assertIn("2.101 la comparten", av)
+        self.assertIn("se cruza con Fixture 12", av)
+        ruta = self.api("informe", {})["ruta"]
+        import zipfile, xml.dom.minidom
+        with zipfile.ZipFile(ruta) as z:
+            for n in z.namelist():
+                xml.dom.minidom.parseString(z.read(n))
+            self.assertIn(b"INFIERNO BEAM 2", z.read("word/document.xml"))
+
     def publicar(self, version, malo=False):
         d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d, True)
         cod = re.sub(r'VERSION = "[^"]+"', 'VERSION = "%s"' % version, CODIGO, count=1).encode()

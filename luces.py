@@ -11,6 +11,7 @@ La contraseña NO se guarda en disco.
 """
 import collections
 import hashlib
+import io
 import json
 import math
 import os
@@ -23,9 +24,10 @@ import sys
 import threading
 import time
 import webbrowser
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "4.0.0"
+VERSION = "4.1.0"
 REPO = "Brainwasher77/adc-dmx"
 PUERTO_WEB = int(os.environ.get("LUCES_PUERTO", "8765"))
 PUERTO_MA = 30000
@@ -84,6 +86,8 @@ class MA:
         self.ultimo_sondeo = time.time()
         self.ecos = collections.deque(maxlen=400)   # comandos de efectos que no se muestran
         self.escena = None
+        self.captura = None     # líneas @@ mientras se lee el patch
+        self.leyendo = threading.Lock()
 
     def anotar(self, tipo, texto):
         with self.lock:
@@ -175,6 +179,11 @@ class MA:
                     t = re.sub(r'(login\s+"[^"]*").*', r"\1 ****", t, flags=re.I)
                 elif clave and len(clave) > 3 and clave in t:
                     t = t.replace(clave, "****")
+                cap = self.captura
+                if cap is not None and "@@" in t:
+                    if "Executing" not in t:
+                        cap.append(t[t.index("@@") + 2:])
+                    continue
                 if "Executing : " in t and t.split("Executing : ", 1)[1].strip() in self.ecos:
                     continue
                 if t:
@@ -322,6 +331,63 @@ class MA:
                 vistos[int(m.group(1))] = m.group(2).strip()
         return sorted(vistos.items())
 
+    # ---- leer el patch (solo consulta, no cambia nada)
+    def _volcar(self, lua, espera=25):
+        """Corre Lua en la consola y devuelve lo que imprime con la marca @@."""
+        self.captura = cap = []
+        try:
+            self.enviar_lote(["Lua \"local g,p=gma.show.getobj,gma.show.property %s gma.feedback('@@F'..'IN')\"" % lua], callado=True)
+            fin = time.time() + espera
+            while time.time() < fin and "FIN" not in cap:
+                time.sleep(0.03)
+                self.comprobar()
+            return [x for x in cap if x != "FIN"], "FIN" in cap
+        finally:
+            self.captura = None
+
+    def leer_luces(self):
+        if not self.leyendo.acquire(False):
+            raise ValueError("ya se están leyendo las luces")
+        try:
+            fixtures, tipos, completo = [], {}, True
+            for clase, palabra in (("F", "Fixture"), ("C", "Channel")):
+                for desde in range(1, 10000, 1000):
+                    sal, ok = self._volcar(
+                        "for i=%d,%d do local h=g.handle('%s '..i) if h then local q=g.parent(h) "
+                        "gma.feedback('@@A~'..i..'~'..h..'~'..(g.amount(h) or 0)..'~'..tostring(p.get(h,'patch'))..'~'..tostring(p.get(h,3))"
+                        "..'~'..(q and g.label(q) or '')..'~'..(g.label(h) or g.name(h) or '')) end end" % (desde, desde + 999, palabra))
+                    if not ok and not sal and not fixtures:
+                        raise ValueError("la consola no respondió a la lectura; mira la respuesta en Comandos")
+                    completo = completo and ok
+                    for x in sal:
+                        c = x.split("~", 7)
+                        if len(c) == 8 and c[0] == "A":
+                            limpio = ["" if v in ("nil", "(-)", "-") else v.strip() for v in c]
+                            fixtures.append({"clase": clase, "id": int(c[1]), "h": c[2], "n": int(float(c[3] or 0)), "patch": limpio[4],
+                                             "tipo": limpio[5], "capa": limpio[6], "nombre": limpio[7], "partes": []})
+            vistos = set()
+            for f in fixtures:
+                if f["n"] > 0 and f["h"] not in vistos:
+                    sal, ok = self._volcar("for i=1,%d do local h=g.handle('%s %d.'..i) if h then gma.feedback('@@I~'..tostring(p.get(h,'patch'))) end end"
+                                           % (min(f["n"], 200), "Fixture" if f["clase"] == "F" else "Channel", f["id"]), 8)
+                    f["partes"] = [x[2:] for x in sal if x.startswith("I~") and direcciones(x[2:])]
+                vistos.add(f["h"])
+            for t in sorted({m.group(1) for m in (re.match(r"\s*(\d+)\s", f["tipo"]) for f in fixtures) if m}, key=int):
+                sal, ok = self._volcar("local h=g.handle('FixtureType %s') if h then for j=0,(p.amount(h) or 0)-1 do "
+                                       "gma.feedback('@@T~'..tostring(p.name(h,j))..'~'..tostring(p.get(h,j))) end end" % t, 5)
+                tipos[t] = {x.split("~", 2)[1]: x.split("~", 2)[2] for x in sal if x.startswith("T~") and x.count("~") >= 2}
+            sal, ok = self._volcar("gma.feedback('@@S~'..tostring(gma.show.getvar('SHOWFILE')))", 5)
+            show = next((x[2:] for x in sal if x.startswith("S~") and x[2:] != "nil"), "")
+            if not fixtures:
+                raise ValueError("la consola no devolvió luces; revisa en Comandos si el usuario tiene permisos")
+            self.crudo = {"fixtures": fixtures, "tipos": tipos, "show": show}
+            inf = organizar(self.crudo)
+            if not completo:
+                inf["avisos"].insert(0, "La consola tardó demasiado en responder: la lista puede estar incompleta.")
+            return inf
+        finally:
+            self.leyendo.release()
+
     def _lista(self, tipo):
         marca = self.n
         self.enviar("List " + tipo)
@@ -366,6 +432,23 @@ DEMO = {
 }
 
 
+DEMO_LUCES = [(1, "INFIERNO BEAM 1", 1, "1.001"), (2, "INFIERNO BEAM 2", 1, "1.021"), (3, "PURGA BEAM 1", 1, "1.041"),
+              (4, "PURGA BEAM 2", 1, "nil"), (11, "CIELO WASH 1", 2, "2.001"), (12, "CIELO WASH 2", 2, "2.010"),
+              (21, "CABINA DJ PAR", 3, "2.101"), (22, "ESCALERAS PAR", 3, "2.101"), (31, "HUMO", 4, "3.500")]
+DEMO_TIPOS = {1: ("Beam 230 Mode 20", 20), 2: ("Wash LED Mode 16", 16), 3: ("Par LED 7ch", 7), 4: ("Haze 2ch", 2)}
+
+
+def demo_patch(cmd):
+    m = re.search(r"for i=(\d+),(\d+) do local h=g.handle\('Fixture '", cmd)
+    if m:
+        return ["@@A~%d~%d~0~%s~%d %s~%s~%s" % (i, 1000 + i, p, t, DEMO_TIPOS[t][0], "LUCES", nom)
+                for i, nom, t, p in DEMO_LUCES if int(m.group(1)) <= i <= int(m.group(2))]
+    m = re.search(r"'FixtureType (\d+)'", cmd)
+    if m:
+        return ["@@T~Name~" + DEMO_TIPOS[int(m.group(1))][0], "@@T~DMX Footprint~%d" % DEMO_TIPOS[int(m.group(1))][1]]
+    return ["@@S~show_demo"] if "SHOWFILE" in cmd else []
+
+
 def servidor_demo():
     """grandMA2 de mentira: contesta lo mínimo para probar la interfaz."""
     srv = socket.socket()
@@ -382,11 +465,13 @@ def servidor_demo():
                     m = re.match(r'Login "([^"]*)"', cmd)
                     if m:
                         sal.append("Logged in as User '%s'" % m.group(1))
-                    m = re.match(r"Lua .*?handle\('([^']+)'.*?'@@(\w+)~'", cmd)
+                    m = None if "local g,p=" in cmd else re.match(r"Lua .*?handle\('([^']+)'.*?'@@(\w+)~'", cmd)
                     if m:
                         for i, nom in enumerate(DEMO.get(m.group(1), []), 1):
                             sal.append("@@%s~%d~%s" % (m.group(2), i, nom))
                         sal.append("@@FIN~" + m.group(2))
+                    elif cmd.startswith('Lua "local g,p='):
+                        sal += demo_patch(cmd) + ["@@FIN"]
                     c.sendall(("\r\n".join(sal) + "\r\n").encode())
             except OSError:
                 pass
@@ -646,6 +731,176 @@ def limpiar_grupos(g):
     return sal[:60]
 
 
+# ------------------------------------------------------------------ informe de luces
+def direcciones(texto):
+    """'1.001' -> [(1, 1)]. También acepta la dirección absoluta (513 -> 2.001)."""
+    texto = str(texto or "")
+    sal = [(int(u), int(a)) for u, a in re.findall(r"(\d+)\.(\d+)", texto)]
+    if not sal and re.fullmatch(r"\s*\d+\s*", texto) and int(texto) > 0:
+        n = int(texto) - 1
+        sal = [(n // 512 + 1, n % 512 + 1)]
+    return [(u, a) for u, a in sal if u > 0 and 1 <= a <= 512]
+
+
+def zona_de(texto):
+    for nom, pat in (("Infierno", "infierno"), ("Purgatorio", "purga"), ("Cielo", "cielo"), ("Paraíso", "para[ií]so"),
+                     ("Inframundo", "inframundo"), ("Tierra", "tierra"), ("Cabina DJ", r"cabina|\bdj\b"), ("Escaleras", "escalera")):
+        if re.search(pat, texto, re.I):
+            return nom
+    return ""
+
+
+def organizar(crudo):
+    """Convierte lo leído de la consola en una lista de luces con sus avisos."""
+    canales = {}
+    for t, props in crudo["tipos"].items():
+        for k, v in props.items():
+            if re.search(r"foot|dmx.*(chan|count|size)|^channels?$", k, re.I) and re.fullmatch(r"\d+", v.strip()) and 0 < int(v) <= 512:
+                canales[t] = int(v)
+                break
+    luces, vistos = [], set()
+    for f in crudo["fixtures"]:
+        if f["h"] in vistos:
+            continue
+        vistos.add(f["h"])
+        m = re.match(r"\s*(\d+)\s+(.*)", f["tipo"])
+        num, tipo = (m.group(1), m.group(2).strip()) if m else ("", f["tipo"].strip())
+        dirs = direcciones(f["patch"])
+        for p in f["partes"]:
+            dirs += [d for d in direcciones(p) if d not in dirs]
+        dirs.sort()
+        luces.append({"id": f["id"], "clase": f["clase"], "nombre": f["nombre"], "tipo": tipo, "capa": f["capa"],
+                      "zona": zona_de(f["nombre"] + " " + f["capa"]), "dirs": dirs, "canales": canales.get(num, 0),
+                      "partes": len(f["partes"])})
+    luces.sort(key=lambda x: (x["dirs"][0] if x["dirs"] else (9999, 0), x["clase"], x["id"]))
+    avisos = []
+    con = [x for x in luces if x["dirs"]]
+    iguales = {}
+    for x in con:
+        iguales.setdefault(x["dirs"][0], []).append(x)
+    for (u, a), xs in sorted(iguales.items()):
+        if len(xs) > 1:
+            avisos.append("%d.%03d la comparten %s." % (u, a, ", ".join(rotulo(x) for x in xs)))
+    for i, x in enumerate(con):
+        u, a = x["dirs"][0]
+        fin = a + x["canales"] - 1
+        if x["canales"] and fin > 512:
+            avisos.append("%s empieza en %d.%03d y se pasa del canal 512." % (rotulo(x), u, a))
+        for y in con[i + 1:]:
+            if y["dirs"][0][0] != u or y["dirs"][0][1] > fin:
+                break
+            if x["canales"] and y["dirs"][0][1] > a:
+                avisos.append("%s (%d.%03d a %03d) se cruza con %s, que empieza en %d.%03d."
+                              % (rotulo(x), u, a, fin, rotulo(y), u, y["dirs"][0][1]))
+    return {"show": crudo["show"], "fecha": time.strftime("%Y-%m-%d %H:%M"), "luces": luces, "avisos": avisos}
+
+
+def rotulo(x):
+    return "%s %d%s" % ("Fixture" if x["clase"] == "F" else "Channel", x["id"], " " + x["nombre"] if x["nombre"] else "")
+
+
+def guardar_informe(inf, crudo=None):
+    carpeta = os.path.expanduser(os.environ.get("LUCES_INFORMES", "~/ADC-DMX"))
+    os.makedirs(carpeta, exist_ok=True)
+    base = os.path.join(carpeta, "Informe de luces " + time.strftime("%Y-%m-%d %H.%M"))
+    with open(base + ".docx", "wb") as f:
+        f.write(docx_informe(inf))
+    with open(base + ".json", "w", encoding="utf-8") as f:
+        json.dump(dict(inf, crudo=crudo), f, ensure_ascii=False, indent=1)
+    return base + ".docx"
+
+
+def docx_informe(inf):
+    def esc(t):
+        t = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(t))
+        return t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    def txt(t, negrita=False, color="", tam=0):
+        p = ("<w:b/>" if negrita else "") + ('<w:color w:val="%s"/>' % color if color else "") + ('<w:sz w:val="%d"/>' % tam if tam else "")
+        return '<w:r><w:rPr>%s</w:rPr><w:t xml:space="preserve">%s</w:t></w:r>' % (p, esc(t))
+
+    def par(t, estilo=""):
+        return "<w:p>%s%s</w:p>" % ('<w:pPr><w:pStyle w:val="%s"/></w:pPr>' % estilo if estilo else "", t if t.startswith("<w:r>") else txt(t))
+
+    def tabla(cab, filas, anchos):
+        def celda(t, an, fondo="", neg=False, color=""):
+            return ('<w:tc><w:tcPr><w:tcW w:w="%d" w:type="dxa"/>%s<w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:before="40" w:after="40"/></w:pPr>%s</w:p></w:tc>'
+                    % (an, '<w:shd w:val="clear" w:color="auto" w:fill="%s"/>' % fondo if fondo else "", txt(t, neg, color, 19)))
+        bor = "".join('<w:%s w:val="single" w:sz="4" w:space="0" w:color="D5CCDD"/>' % k for k in ("top", "left", "bottom", "right", "insideH", "insideV"))
+        s = '<w:tbl><w:tblPr><w:tblW w:w="%d" w:type="dxa"/><w:tblBorders>%s</w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="90" w:type="dxa"/><w:right w:w="90" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>%s</w:tblGrid>' % (
+            sum(anchos), bor, "".join('<w:gridCol w:w="%d"/>' % a for a in anchos))
+        s += '<w:tr><w:trPr><w:cantSplit/><w:tblHeader/></w:trPr>%s</w:tr>' % "".join(celda(c, a, "6B3F91", True, "FFFFFF") for c, a in zip(cab, anchos))
+        for i, f in enumerate(filas):
+            s += '<w:tr><w:trPr><w:cantSplit/></w:trPr>%s</w:tr>' % "".join(
+                celda(c, a, "F1F9E9" if i % 2 else "", j == 0) for j, (c, a) in enumerate(zip(f, anchos)))
+        return s + "</w:tbl>" + par("")
+
+    L = inf["luces"]
+    con = [x for x in L if x["dirs"]]
+    sin = [x for x in L if not x["dirs"]]
+    univ = sorted({d[0] for x in con for d in x["dirs"]})
+    hay_can = any(x["canales"] for x in con)
+    c = [par("Informe de luces", "Title"),
+         par("Show: %s. Leído de grandMA2 el %s." % (inf["show"] or "sin nombre", inf["fecha"])),
+         par("Resumen", "Heading1"),
+         tabla(["Dato", "Valor"], [["Luces en el show", len(L)], ["Con dirección DMX", len(con)], ["Sin dirección DMX", len(sin)],
+                                   ["Universos en uso", ", ".join(map(str, univ)) or "ninguno"], ["Avisos para revisar", len(inf["avisos"])]], [4200, 5000]),
+         par("La dirección se lee universo.canal: 2.101 es el canal 101 del universo 2. Es el canal donde empieza la luz."
+             + ("" if hay_can else " La consola no informó cuántos canales usa cada luz, así que no se calculó dónde termina."))]
+    if inf["avisos"]:
+        c += [par("Para revisar", "Heading1"), par("Compartir dirección puede ser a propósito: esas luces hacen siempre lo mismo.")]
+        c += [par(a, "Lista") for a in inf["avisos"]]
+    c.append(par("Luces por universo", "Heading1"))
+    for u in univ:
+        xs = sorted(((d, x) for x in con for d in x["dirs"][:1] if d[0] == u), key=lambda p: p[0])
+        otros = [x for x in con if x["dirs"][0][0] != u and any(d[0] == u for d in x["dirs"])]
+        c.append(par("Universo %d" % u, "Heading2"))
+        filas = []
+        for (uu, a), x in xs:
+            hasta = "%d.%03d" % (uu, min(512, a + x["canales"] - 1)) if x["canales"] else "—"
+            filas.append(["%d.%03d" % (uu, a), hasta, "%s%d" % ("" if x["clase"] == "F" else "Ch ", x["id"]), x["nombre"] or "—", x["tipo"] or "—", x["zona"] or "—", x["capa"] or "—"])
+        cab, an = ["Dirección", "Hasta", "ID", "Nombre", "Tipo de luz", "Zona", "Capa"], [1250, 1150, 950, 3100, 4100, 1500, 1900]
+        if not hay_can:
+            filas, cab, an = [f[:1] + f[2:] for f in filas], cab[:1] + cab[2:], [1350, 1050, 3400, 4600, 1600, 1950]
+        c.append(par("%d luces empiezan en este universo." % len(xs)) if len(xs) != 1 else par("1 luz empieza en este universo."))
+        if filas:
+            c.append(tabla(cab, filas, an))
+        if otros:
+            c.append(par("También usan canales de este universo: " + ", ".join(rotulo(x) for x in otros) + "."))
+    if sin:
+        c += [par("Luces sin dirección", "Heading1"), par("Están en el show pero la consola no les envía señal."),
+              tabla(["ID", "Nombre", "Tipo de luz", "Zona", "Capa"], [["%s%d" % ("" if x["clase"] == "F" else "Ch ", x["id"]), x["nombre"] or "—", x["tipo"] or "—", x["zona"] or "—", x["capa"] or "—"] for x in sin], [1100, 3900, 5000, 1800, 2150])]
+    tipos = {}
+    for x in L:
+        tipos.setdefault(x["tipo"] or "Sin tipo", []).append(x)
+    c += [par("Cuántas hay de cada tipo", "Heading1"),
+          tabla(["Tipo de luz", "Cantidad", "ID"], [[t, len(xs), ", ".join(str(x["id"]) for x in xs)] for t, xs in sorted(tipos.items(), key=lambda p: (-len(p[1]), p[0]))], [5200, 1300, 7450])]
+    W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+    cuerpo = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document %s><w:body>%s<w:sectPr><w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/><w:pgMar w:top="1000" w:right="940" w:bottom="1000" w:left="940" w:header="600" w:footer="600" w:gutter="0"/></w:sectPr></w:body></w:document>' % (W, "".join(c))
+
+    def est(i, nom, ppr, rpr, base="Normal"):
+        return '<w:style w:type="paragraph" w:styleId="%s"><w:name w:val="%s"/><w:basedOn w:val="%s"/><w:next w:val="Normal"/><w:qFormat/><w:pPr>%s</w:pPr><w:rPr>%s</w:rPr></w:style>' % (i, nom, base, ppr, rpr)
+    estilos = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles %s><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Calibri"/><w:sz w:val="22"/><w:lang w:val="es-CO"/></w:rPr></w:rPrDefault></w:docDefaults>'
+               '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:spacing w:after="120"/></w:pPr></w:style>' % W
+               + est("Title", "Title", '<w:spacing w:after="80"/>', '<w:b/><w:color w:val="6B3F91"/><w:sz w:val="52"/>')
+               + est("Heading1", "heading 1", '<w:keepNext/><w:spacing w:before="320" w:after="120"/><w:outlineLvl w:val="0"/>', '<w:b/><w:color w:val="6B3F91"/><w:sz w:val="32"/>')
+               + est("Heading2", "heading 2", '<w:keepNext/><w:spacing w:before="240" w:after="80"/><w:outlineLvl w:val="1"/>', '<w:b/><w:color w:val="4B7A22"/><w:sz w:val="26"/>')
+               + est("Lista", "Lista", '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr><w:spacing w:after="60"/>', "") + "</w:styles>")
+    num = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering %s><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="•"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="460" w:hanging="260"/></w:pPr></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>' % W
+    R, CT = "http://schemas.openxmlformats.org/officeDocument/2006/relationships", "application/vnd.openxmlformats-officedocument.wordprocessingml."
+    X = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    RP = "http://schemas.openxmlformats.org/package/2006/relationships"
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", X + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="%sdocument.main+xml"/><Override PartName="/word/styles.xml" ContentType="%sstyles+xml"/><Override PartName="/word/numbering.xml" ContentType="%snumbering+xml"/></Types>' % (CT, CT, CT))
+        z.writestr("_rels/.rels", X + '<Relationships xmlns="%s"><Relationship Id="r1" Type="%s/officeDocument" Target="word/document.xml"/></Relationships>' % (RP, R))
+        z.writestr("word/_rels/document.xml.rels", X + '<Relationships xmlns="%s"><Relationship Id="r1" Type="%s/styles" Target="styles.xml"/><Relationship Id="r2" Type="%s/numbering" Target="numbering.xml"/></Relationships>' % (RP, R, R))
+        z.writestr("word/document.xml", cuerpo)
+        z.writestr("word/styles.xml", estilos)
+        z.writestr("word/numbering.xml", num)
+    return b.getvalue()
+
+
 # ------------------------------------------------------------------ actualizaciones
 def numeros(v):
     return tuple(int(x) for x in re.findall(r"\d+", v)[:3])
@@ -725,6 +980,7 @@ class Actualizador:
 
 # ------------------------------------------------------------------ web
 ma = MA()
+informe = {"datos": None}
 escena = ma.escena = Escena(ma)
 act = Actualizador()
 conf = leer_config()
@@ -847,6 +1103,16 @@ class Web(BaseHTTPRequestHandler):
                 return self._resp(200, {"ok": True, "config": c})
             if self.path == "/api/leer":
                 return self._resp(200, {"config": conf_actual()})
+            if self.path == "/api/luces":
+                informe["datos"] = ma.leer_luces()
+                return self._resp(200, {"informe": informe["datos"]})
+            if self.path == "/api/informe":
+                if not informe["datos"]:
+                    return self._resp(400, {"error": "Primero lee las luces"})
+                ruta = guardar_informe(informe["datos"], ma.crudo)
+                if sys.platform == "darwin":
+                    subprocess.Popen(["/usr/bin/open", ruta])
+                return self._resp(200, {"ruta": ruta})
             if self.path == "/api/importar":
                 pagina = max(1, min(999, int(d.get("pagina") or 1)))
                 r = ma.importar(pagina)
@@ -957,6 +1223,9 @@ details summary{cursor:pointer;font-weight:600;padding:8px 0;margin-bottom:8px}
 .caja h3{margin-bottom:12px}.caja label.c{display:grid;gap:5px;color:var(--s);margin-bottom:12px}
 .fav{display:grid;grid-template-columns:1fr auto 1fr auto auto;gap:8px;margin-bottom:8px;max-width:860px}
 code{font-family:var(--mono);color:var(--v)}
+.datos{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px}.datos div{background:var(--p);border-radius:12px;padding:10px 16px;color:var(--s)}.datos b{display:block;color:var(--t);font:600 20px var(--mono)}
+.avs{background:#2f2a1c;border-radius:12px;padding:12px 16px;margin-bottom:16px}.avs ul{margin:6px 0 0;padding-left:18px}
+table{width:100%;border-collapse:collapse;margin-bottom:22px}th{text-align:left;color:var(--s);font-weight:500;padding:6px 10px;position:sticky;top:-22px;background:var(--f)}td{padding:8px 10px;border-top:1px solid var(--l)}td.d{font:600 14px var(--mono);color:var(--v);white-space:nowrap}td.n{font-family:var(--mono)}
 /* barra */
 footer{grid-column:1/-1;background:var(--p);border-top:1px solid var(--l);display:flex;gap:18px;align-items:center;padding:11px 16px}
 footer .fila{flex-wrap:nowrap}footer label{color:var(--s);white-space:nowrap}
@@ -974,6 +1243,7 @@ footer .fila{flex-wrap:nowrap}footer label{color:var(--s);white-space:nowrap}
 <aside><h1>ADC<b>-DMX</b></h1><nav>
 <button data-s="vivo" aria-label="En vivo"><svg viewBox="0 0 24 24"><path d="M7 5l11 7-11 7z"/></svg><span>En vivo</span></button>
 <button data-s="crear" aria-label="Crear"><svg viewBox="0 0 24 24"><path d="M3 12c3-9 6-9 9 0s6 9 9 0"/></svg><span>Crear</span></button>
+<button data-s="luces" aria-label="Luces"><svg viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M8 14a6 6 0 1 1 8 0c-.7.7-1 1.300-1 2H9c0-.7-.3-1.300-1-2z"/></svg><span>Luces</span></button>
 <button data-s="consola" aria-label="Comandos"><svg viewBox="0 0 24 24"><path d="M5 7l5 5-5 5M13 17h6"/></svg><span>Comandos</span></button>
 <button data-s="ajustes" aria-label="Ajustes"><svg viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg><span>Ajustes</span></button>
 </nav><button id="nueva" class="pri" style="display:none;margin-top:14px"></button><div id="est" role="status"><i></i><span>Sin conexión</span></div></aside>
@@ -992,6 +1262,8 @@ footer .fila{flex-wrap:nowrap}footer label{color:var(--s);white-space:nowrap}
  <div class="caja air"><div class="cab"><h3>3. Al aire</h3></div><div id="aire"></div>
   <form id="fl" style="margin-top:16px"><label class="c">Guardar esto como look<input id="nl" placeholder="Ej.: Infierno rojo" maxlength="40" autocomplete="off"></label><button class="pri" style="width:100%">Guardar look</button></form></div>
 </div></section>
+<section id="luces"><div class="cab"><h2>Luces del show</h2><div class="der"><button id="lword" style="display:none">Guardar informe en Word</button><button id="lleer" class="pri">Leer luces</button></div></div>
+ <p class="nota" id="lmsg">Lee de la consola cada luz con su universo y dirección DMX. No cambia nada del show.</p><div id="lres"></div></section>
 <section id="consola"><div class="cab"><h2>Comandos</h2></div>
  <form id="fcmd" class="fila" style="margin-bottom:12px"><input id="cmd" aria-label="Comando" placeholder="Group 1 At 50" style="flex:1;font-family:var(--mono)" autocomplete="off" spellcheck="false"><button class="pri">Enviar</button></form>
  <div id="log" tabindex="0" aria-label="Respuestas de grandMA2"></div></section>
@@ -1152,6 +1424,16 @@ async function importa(){const o=$("#impres");leyendo=true;$("#bimp").disabled=t
 $("#bimp").onclick=importa;
 $("#buscar").onclick=async()=>{const b=$("#buscar");b.disabled=true;$("#actmsg").textContent="Buscando…";try{await api("buscar");await sondeo()}catch(e){aviso(e.message)}b.disabled=false};
 $("#nueva").onclick=async()=>{if(!confirm("La app se reinicia y tendrás que conectarte otra vez. Los efectos se detienen y las luces quedan fijas.\n\n¿Reiniciar ahora?"))return;try{await api("reiniciar");aviso("Actualizando…",true)}catch(e){aviso(e.message)}};
+/* luces */
+let INF=null,fu="";const dir=d=>d[0]+"."+String(d[1]).padStart(3,"0");
+$("#lleer").onclick=async()=>{const b=$("#lleer");b.disabled=true;b.textContent="Leyendo…";$("#lmsg").textContent="Leyendo el patch. Puede tardar hasta un minuto.";try{INF=(await api("luces")).informe;fu="";$("#lmsg").textContent="Show: "+(INF.show||"sin nombre")+". Leído el "+INF.fecha+"."}catch(e){$("#lmsg").textContent=e.message}b.textContent=INF?"Leer otra vez":"Leer luces";b.disabled=false;pLuces()};
+$("#lword").onclick=async()=>{try{const r=await api("informe");aviso("Informe guardado en tu carpeta ADC-DMX: "+r.ruta.split("/").pop(),true)}catch(e){aviso(e.message)}};
+function pLuces(){$("#lword").style.display=INF?"":"none";if(!INF)return;const L=INF.luces,us=[...new Set(L.filter(x=>x.dirs.length).map(x=>x.dirs[0][0]))].sort((a,b)=>a-b),sin=L.filter(x=>!x.dirs.length).length;
+ const d=(n,t)=>el("div",{},el("b",{},n),t),ver=L.filter(x=>fu===""||(fu==="sin"?!x.dirs.length:x.dirs.some(y=>y[0]===fu)));
+ $("#lres").replaceChildren(el("div",{class:"datos"},d(L.length,"luces"),d(us.length,us.length===1?"universo":"universos"),d(sin,"sin dirección")),
+  ...(INF.avisos.length?[el("div",{class:"avs"},el("b",{},"Para revisar"),el("ul",{},...INF.avisos.map(a=>el("li",{},a))))]:[]),
+  el("div",{class:"tabs",style:"max-width:720px;overflow-x:auto"},...[["","Todas"],...us.map(u=>[u,"Universo "+u]),...(sin?[["sin","Sin dirección"]]:[])].map(([k,n])=>el("button",{style:"white-space:nowrap","aria-selected":fu===k,onclick:()=>{fu=k;pLuces()}},n))),
+  el("table",{},el("thead",{},el("tr",{},...["Dirección","Canales","ID","Nombre","Tipo","Capa"].map(h=>el("th",{},h)))),el("tbody",{},...ver.map(x=>el("tr",{},el("td",{class:"d"},x.dirs.length?dir(x.dirs[0]):"—"),el("td",{class:"n"},x.canales||"—"),el("td",{class:"n"},(x.clase==="F"?"":"Ch ")+x.id),el("td",{},x.nombre||"—"),el("td",{},x.tipo||"—"),el("td",{},x.capa||"—"))))))}
 /* comandos */
 const hist=[];let hi=0;$("#fcmd").onsubmit=e=>{e.preventDefault();const c=$("#cmd").value.trim();if(c&&corre(c)){hist.push(c);hi=hist.length;$("#cmd").value=""}};
 $("#cmd").onkeydown=e=>{if(e.key==="ArrowUp"&&hi>0){e.preventDefault();$("#cmd").value=hist[--hi]}else if(e.key==="ArrowDown"&&hi<hist.length){e.preventDefault();$("#cmd").value=hist[++hi]||""}};
@@ -1167,7 +1449,7 @@ function anima(){requestAnimationFrame(anima);if(++cuadro%2)return;const p=pos()
  luces.forEach((b,g)=>{b.style.opacity=D[g]!=null?D[g]/100:K[g]!=null?1:0;b.style.background=K[g]!=null?cssP(K[g]):"#f4f2f6"});
  if(tab==="fx"&&!quieto.matches)prev.forEach(([t,is])=>{const v=valores({tipo:t,tiempos:t==="respirar"||t==="ola"?4:1,min:8,max:100,...DEMO},5,p,S.bpm);is.forEach((x,i)=>{if(ESC.includes(t))x.style.background=CDEMO[v[i]];else x.style.opacity=v[i]/100})})}
 anima();
-let son=false;function estados(){const c=E.estado==="conectado";document.body.classList.toggle("des",!c);$$("#vivo button,#crear button,#fcmd button,#tap,#negro,#soltar2").forEach(b=>{if(!["edl"].includes(b.id)&&!b.closest("#tabs"))b.disabled=!c&&!(b.closest("#looks")&&edl)});$("#bimp").disabled=!c||leyendo}
+let son=false;function estados(){const c=E.estado==="conectado";document.body.classList.toggle("des",!c);$$("#vivo button,#crear button,#fcmd button,#tap,#negro,#soltar2").forEach(b=>{if(!["edl"].includes(b.id)&&!b.closest("#tabs"))b.disabled=!c&&!(b.closest("#looks")&&edl)});$("#bimp").disabled=!c||leyendo;if($("#lleer").textContent!=="Leyendo…")$("#lleer").disabled=!c}
 async function sondeo(){if(son)return;son=true;try{const r=await fetch("/api/estado?desde="+ult,{headers:{"X-Luces":TOKEN}});if(r.status===403)return location.reload();E=await r.json();escena(E.escena);
  const L=$("#log"),abajo=L.scrollHeight-L.scrollTop-L.clientHeight<40;E.log.forEach(l=>{if(l.n<=ult)return;ult=l.n;L.append(el("div",{class:l.t},(l.t==="yo"?"> ":"")+l.x))});while(L.childElementCount>500)L.firstChild.remove();if(abajo)L.scrollTop=L.scrollHeight}
  catch(e){E={estado:"caido"}}finally{son=false}

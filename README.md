@@ -24,6 +24,7 @@ Telnet no cifra la contraseña: usa una que no tengas en otro lado y no abras el
 
 - **En vivo:** looks, botones y ejecutores para la noche.
 - **Crear:** eliges luces, les das color o un efecto, y lo guardas como look.
+- **Luces:** lee el patch de la consola (universo, dirección, tipo) y guarda un informe en Word en `~/ADC-DMX`.
 - **Soltar todo:** quita lo que puso la app y vuelve a mandar el show de la consola.
 
 Los efectos de la app se mueven entre grupos y los calcula el Mac. Los efectos guardados en el show los mueve la consola.
