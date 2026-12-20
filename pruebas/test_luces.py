@@ -235,6 +235,53 @@ class Pruebas(unittest.TestCase):
         self.assertIn("Error #72", self.api("diagnostico", {"n": 201})["texto"])
         self.assertNotIn("secreta9", open(tempfile.gettempdir() + "/adc-diag/planos/diagnostico.txt", encoding="utf-8").read())
 
+    def test_deshacer_y_movimiento(self):
+        self.abrir(); self.conectar()
+        for v in (20, 40, 60):                       # un fader seguido es un solo paso
+            self.api("poner", {"grupos": [-1, -2], "attr": "dim", "val": v})
+        self.api("poner", {"grupos": [-1, -2], "attr": "p4", "val": 3})
+        self.api("poner", {"grupos": [-1], "attr": "dim", "val": 99, "junto": True})
+        self.assertEqual(self.api("deshacer", {})["escena"]["base"], [[-2, "dim", 60], [-1, "dim", 60]])
+        e = self.api("deshacer", {})["escena"]
+        self.assertEqual((e["base"], e["atras"]), ([], None))
+        with self.assertRaises(urllib.error.HTTPError) as c:
+            self.api("deshacer", {})
+        c.exception.close()
+        self.ma.recibido.clear()
+        self.api("efecto", {"tipo": "movcruz", "grupos": [-1, -2], "tiempos": 8, "colores": [1, 5]})
+        self.espera(lambda: "Fixture 1 At Preset 2.1" in self.ma.recibido and "Fixture 2 At Preset 2.5" in self.ma.recibido)
+        i = self.api("estado?desde=0")["escena"]["efectos"][0]["id"]
+        self.assertEqual(self.api("efecto", {"id": i, "tipo": "movcruz", "grupos": [-2, -1], "tiempos": 8, "colores": [1, 5]})["escena"]["efectos"][0]["grupos"], [-2, -1])
+
+    def test_demo_trae_los_nombres(self):
+        self.abrir()
+        self.assertTrue(self.api("conectar", {"demo": True})["ok"])
+        c = self.api("importar", {"pagina": 1})["cuenta"]
+        self.assertTrue(c["grupos"] and c["presets"] and c["ejecutores"], c)
+
+    def test_arreglar(self):
+        self.abrir(); self.conectar()
+        self.api("config", {"ejecutores": [{"p": 1, "n": 107, "nombre": "Exec 1.107"}]})
+        self.api("poner", {"grupos": [-9], "attr": "dim", "val": 50}); self.ma.recibido.clear()
+        c = self.api("arreglar", {"tipo": "nombre", "obj": "Executor 1.107", "texto": 'Ca"ñón;\n'})["config"]
+        self.assertEqual(c["ejecutores"][0]["nombre"], "Cañón")
+        self.api("arreglar", {"tipo": "grupo", "n": 7, "ids": [5, 6]})
+        self.espera(lambda: self.ma.recibido == ['Label Executor 1.107 "Cañón"', "ClearAll", "Fixture 5 + 6", "Store Group 7 /overwrite", "ClearAll", "Fixture 9 At 50"])
+        for d in ({"tipo": "nombre", "obj": "Root 1.1", "texto": "x"}, {"tipo": "grupo", "n": 7, "ids": []}, {}):
+            with self.assertRaises(urllib.error.HTTPError) as x:
+                self.api("arreglar", d)
+            x.exception.close()
+
+    def test_avisa_blind(self):
+        self.abrir(); self.conectar()
+        aviso = lambda: any(l["t"] == "av" for l in self.api("estado?desde=0")["log"])
+        self.api("probar", {"n": 201}); time.sleep(1.6)
+        self.ma.recibido.clear(); self.api("probar", {}); time.sleep(1.5)
+        self.assertFalse(aviso())                    # la salida sí cambió
+        self.ma.freno = True; self.addCleanup(setattr, self.ma, "freno", False)
+        self.api("probar", {"n": 201}); time.sleep(1.6)
+        self.api("probar", {}); self.espera(aviso)
+
     def test_cambio_suave(self):
         self.abrir(); self.conectar()
         self.api("look", {"id": "a", "base": [[-1, "dim", 0], [-2, "dim", 80]]})

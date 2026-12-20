@@ -14,5 +14,6 @@
 <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSLocalNetworkUsageDescription</key><string>Para conectarse al computador con grandMA2 en tu red.</string>
+<key>NSMicrophoneUsageDescription</key><string>Para seguir el tempo de la música. No se graba ni se envía nada.</string>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 </dict></plist>

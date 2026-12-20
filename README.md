@@ -77,3 +77,12 @@ python3 -m unittest discover pruebas    # grandMA2 simulado
 - Crear → **Acomodar**: se arrastran sobre el plano, también sin conexión con la consola. Se guardan solas.
 - El plano muestra el brillo y el color de lo que la app tiene al aire.
 - iPad y celular: código QR para entrar sin escribir el PIN.
+
+## Novedades de la 6.0
+
+- **Show**: qué está al aire, Siguiente y Anterior (también con las flechas), lista del show, vista previa en el plano sin lanzar, Deshacer y Luz segura.
+- **Rápido**: zona, color, movimiento, intensidad y visuales de Resolume con un toque.
+- **Efectos** que recorren las luces según su lugar en el plano, y movimiento entre posiciones guardadas en el show.
+- **Revisar show** (en Luces): encuentra luces sin dirección, cruces, nombres que faltan y grupos por rehacer. Guarda una copia antes de corregir.
+- **Oír música**: sigue el tempo con el micrófono del Mac. No graba nada. Pide instalar la ventana nueva una vez.
+- Aviso cuando la consola recibe las órdenes pero no las saca, por ejemplo en Blind.

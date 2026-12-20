@@ -87,6 +87,7 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
         var env = ProcessInfo.processInfo.environment
         env["LUCES_PUERTO"] = String(puerto)
         env["LUCES_SIN_NAVEGADOR"] = "1"
+        env["LUCES_MICRO"] = "1"
         env["LUCES_APP_DIR"] = carpeta.path
         env["LUCES_PADRE"] = String(ProcessInfo.processInfo.processIdentifier)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -197,6 +198,12 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
 
     func webView(_ w: WKWebView, decidePolicyFor a: WKNavigationAction, decisionHandler h: @escaping (WKNavigationActionPolicy) -> Void) {
         h(a.request.url?.host == "127.0.0.1" ? .allow : .cancel)
+    }
+
+    // El micrófono solo se usa para seguir el tempo de la música. macOS pide permiso la primera vez.
+    @available(macOS 12.0, *)
+    func webView(_ w: WKWebView, requestMediaCapturePermissionFor o: WKSecurityOrigin, initiatedByFrame f: WKFrameInfo, type t: WKMediaCaptureType, decisionHandler h: @escaping (WKPermissionDecision) -> Void) {
+        h(o.host == "127.0.0.1" && t == .microphone ? .grant : .deny)
     }
 
     func webViewWebContentProcessDidTerminate(_ w: WKWebView) { w.reload() }
