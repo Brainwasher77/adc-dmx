@@ -326,6 +326,7 @@ class Pruebas(unittest.TestCase):
     def test_cambio_suave(self):
         self.abrir(); self.conectar()
         self.api("look", {"id": "a", "base": [[-1, "dim", 0], [-2, "dim", 80]]})
+        self.espera(lambda: "Fixture 2 At 80" in self.ma.recibido)
         self.ma.recibido.clear()
         self.api("look", {"id": "b", "base": [[-1, "dim", 100], [-1, "p4", 3]], "suave": 1})
         self.espera(lambda: "ClearAll" in self.ma.recibido, 4)
