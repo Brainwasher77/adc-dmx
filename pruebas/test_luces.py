@@ -233,7 +233,7 @@ class Pruebas(unittest.TestCase):
         self.assertIn("no cambió", self.api("diagnostico", {"n": 201})["texto"])
         self.ma.falla = True; self.addCleanup(setattr, self.ma, "falla", False)
         self.assertIn("Error #72", self.api("diagnostico", {"n": 201})["texto"])
-        self.assertNotIn("secreta9", open(tempfile.gettempdir() + "/adc-diag/diagnostico.txt", encoding="utf-8").read())
+        self.assertNotIn("secreta9", open(tempfile.gettempdir() + "/adc-diag/planos/diagnostico.txt", encoding="utf-8").read())
 
     def test_cambio_suave(self):
         self.abrir(); self.conectar()

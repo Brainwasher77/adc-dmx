@@ -29,7 +29,7 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "5.2.3"
+VERSION = "5.2.4"
 REPO = "Brainwasher77/adc-dmx"
 PUERTO_WEB = int(os.environ.get("LUCES_PUERTO", "8765"))
 PUERTO_MA = 30000
@@ -402,9 +402,8 @@ class MA:
                     "DMX antes    %s" % antes, "DMX durante  %s" % durante, "", "Respuestas:"] + ["%s %s" % (l["t"], l["x"]) for l in resp] + ["", "Ejecutores:"] + faders
             hoja += ["", "Últimos comandos:"] + ["%s %s" % (l["t"], l["x"]) for l in self.desde(0)[-150:] if "login" not in l["x"].lower()]
             if not self.demo:
-                carpeta = os.path.dirname(carpeta_planos())
-                os.makedirs(carpeta, exist_ok=True)
-                with open(os.path.join(carpeta, "diagnostico.txt"), "w", encoding="utf-8") as f:
+                os.makedirs(carpeta_planos(), exist_ok=True)
+                with open(os.path.join(carpeta_planos(), "diagnostico.txt"), "w", encoding="utf-8") as f:
                     f.write("\n".join(hoja) + "\n")
             return t
         finally:
@@ -628,7 +627,7 @@ class Escena:
             return {"base": [[g, a, v] for (g, a), v in sorted(self.base.items())],
                     "efectos": [dict(e) for e in self.efectos],
                     "bpm": self.bpm, "pos": self.pos(), "look": self.look,
-                    "cambiando": bool(self.cambio),
+                    "cambiando": bool(self.cambio), "prueba": self.prueba[0] if self.prueba else 0,
                     "auto": self.auto and {"momento": self.auto["momento"], "compases": self.auto["compases"],
                                            "faltan": max(0, self.auto["sigue"] - self.pos()) / 4.0}}
 
@@ -668,7 +667,8 @@ class Escena:
         oc = self._ocupados()
         fijos = {k: v for k, v in self.base.items() if k not in oc}
         mov = self._instante()
-        self.ma.enviar_lote(["ClearAll"] + self.comandos(fijos, True) + self.comandos(mov))
+        self.ma.enviar_lote(["ClearAll"] + self.comandos(fijos, True) + self.comandos(mov)
+                            + (self.prueba[2] if self.prueba else []))
         self.ultimo = mov
 
     def _instante(self):
@@ -710,7 +710,7 @@ class Escena:
             self.look = ""
 
     def probar(self, n=None, color=None):
-        """Prende una lámpara en blanco mientras se toca en el plano, sin cambiar lo que hay al aire."""
+        """Prende una lámpara en blanco hasta tocar otra o soltarla, sin cambiar lo que hay al aire."""
         with self.lock:
             if self.prueba:
                 self.prueba = None
@@ -723,8 +723,9 @@ class Escena:
             cmds = {(g, "dim"): 100}
             if color:
                 cmds[(g, "p4")] = max(1, min(9999, int(color)))
-            self.ma.enviar_lote(self.comandos(cmds))
-            self.prueba = (g, time.monotonic())
+            cmds = self.comandos(cmds)
+            self.ma.enviar_lote(cmds)
+            self.prueba = (g, time.monotonic(), cmds)
 
     def _cerrar_cambio(self):
         """Si alguien toca algo a mitad de un cambio suave, se completa ya."""
@@ -775,7 +776,7 @@ class Escena:
             self.ma.comprobar()
             self.cambio = None
             if grupos is None:
-                self.base, self.efectos, self.auto = {}, [], None
+                self.base, self.efectos, self.auto, self.prueba = {}, [], None, None
             else:
                 grupos = limpiar_grupos(grupos)
                 self.base = {k: v for k, v in self.base.items() if k[0] not in grupos}
@@ -875,7 +876,7 @@ class Escena:
         while True:
             espera = 1 / 12.0
             with self.lock:
-                if self.prueba and time.monotonic() - self.prueba[1] > 60:   # por si nadie avisó que la soltaron
+                if self.prueba and time.monotonic() - self.prueba[1] > 120:   # por si la dejaron prendida
                     try:
                         self.probar()
                     except OSError:
@@ -1649,9 +1650,9 @@ textarea{width:100%;min-height:170px;background:var(--f);color:var(--t);border:1
 </section>
 <section id="crear"><div class="crear">
  <div class="caja"><div class="cab"><h3 id="seltxt">1. Elige luces</h3><div class="der"><button id="acomoda" class="lim chi solo">Acomodar</button><button id="listo" class="pri chi">Listo</button><button id="amplia" class="lim chi">Ampliar</button><button id="quitar" class="lim chi">Ninguna</button></div></div><p id="pista"></p><div class="tabs" id="vistas" style="margin:0 0 14px"></div><div id="mapa" class="mapa"></div><div id="grupos"></div></div>
- <div class="caja"><h3 style="margin-bottom:12px">2. Dales luz, color o un efecto</h3>
+ <div class="caja"><div class="cab"><h3>2. Dales luz, color o un efecto</h3><div class="der solo"><button id="diag" class="lim chi" style="white-space:nowrap">¿No prenden?</button></div></div><p class="nota" id="diagt" style="margin:0 0 12px;display:none"></p>
   <div class="fila"><div id="dim" class="fad h"></div><button data-dim="0">0</button><button data-dim="50">50</button><button data-dim="100">Full</button></div>
-  <div class="tabs" id="tabs" role="tablist"></div><div id="panel"></div><div class="solo" style="margin-top:18px"><button id="diag" class="lim chi">¿No prenden? Revisar</button><p class="nota" id="diagt" style="margin:10px 0 0"></p></div></div>
+  <div class="tabs" id="tabs" role="tablist"></div><div id="panel"></div></div>
  <div class="caja air"><div class="cab"><h3>3. Al aire</h3></div><div id="aire"></div>
   <form id="fl" class="solo" style="margin-top:16px"><label class="c">Guardar esto como look<input id="nl" placeholder="Ej.: Infierno rojo" maxlength="40" autocomplete="off"></label><label class="c" style="margin-bottom:12px;display:grid;gap:5px;color:var(--s)">Momento de la noche<select id="ml"></select></label><button class="pri" style="width:100%">Guardar look</button></form></div>
 </div></section>
@@ -1739,7 +1740,7 @@ function valores(e,n,pos,bpm){const f=pos/ciclo(e,bpm),p=Math.floor(f),t=e.tipo,
  return k.map(x=>e.min+(e.max-e.min)*x)}
 /* escena que llega del motor */
 let firma="",tS=performance.now();const pos=()=>S.pos+(performance.now()-tS)/60000*S.bpm;
-function escena(x){S=x;tS=performance.now();const f=JSON.stringify([x.base,x.efectos,x.look,!!x.auto]);if(document.activeElement!==$("#bpm"))$("#bpm").value=Math.round(x.bpm);if(f!==firma){firma=f;pAire();pPanel();pLooks();sincDim();estados()}}
+function escena(x){S=x;tS=performance.now();if(probada!=null&&x.prueba!==probada&&tS-probT>2500){probada=null;pHerr()}const f=JSON.stringify([x.base,x.efectos,x.look,!!x.auto]);if(document.activeElement!==$("#bpm"))$("#bpm").value=Math.round(x.bpm);if(f!==firma){firma=f;pAire();pPanel();pLooks();sincDim();estados()}}
 const suyo=(g,a)=>{const b=S.base.find(x=>x[0]===g&&x[1]===a);return b&&b[2]};
 function sincDim(){if(cola.dim&&cola.dim.b)return;const v=[...sel].map(g=>suyo(g,"dim"));dim.pinta(v.length&&v.every(x=>x===v[0])&&v[0]!=null?v[0]:null)}
 /* lugar: "Piso / Zona: tipo 1-4, 7=Nombre; otro 10" */
@@ -1772,25 +1773,25 @@ function apunta(antes){if(antes===copiaPos())return;pasos.push(antes);if(pasos.l
 const lee=b=>[parseFloat(b.style.left),parseFloat(b.style.top)];
 function pon(b,x,y){x=R1(tope(x));y=R1(tope(y));b.style.left=x+"%";b.style.top=y+"%";const h=halos.get(+b.dataset.n);if(h){h.style.left=x+"%";h.style.top=y+"%"}(C.posiciones=C.posiciones||{})[b._k]=[x,y]}
 const blancoP=()=>{const B=coloresP().filter(p=>colorDe(p.nombre)[0]==="#ffffff"&&!/warm|c[aá]lid|medium|cold|fr[ií]o|frost|diffus|\d{4}/i.test(p.nombre)),p=B.find(p=>/^\W*(white|blanco)\W*$/i.test(p.nombre))||B[0];return p&&p.n};
-function prueba(n){if(C.probar===false||E.estado!=="conectado"||n>=0||NOLUZ.test(LAMP[-n].tipo))return;probada=n;orden("probar",{n:-n,color:blancoP()})}
-function finPrueba(){if(probada==null)return;probada=null;orden("probar",{})}addEventListener("blur",finPrueba);
+let probT=0;function prueba(n){if(C.probar===false||E.estado!=="conectado"||n>=0||NOLUZ.test(LAMP[-n].tipo)){finPrueba();return}if(probada===n)return;probada=n;probT=performance.now();orden("probar",{n:-n,color:blancoP()}).then(ok=>{if(!ok&&probada===n)probada=null;pHerr()})}
+function finPrueba(){if(probada==null)return;probada=null;orden("probar",{});pHerr()};
 function foco(t,n,p,pl,guardaK,H){const luz=el("i"),cl=claseL(t.tipo);luces.set(-n,luz);
  if(H){const h=el("div",{class:"halo"+(cl||(/beam/i.test(t.tipo)?" h":"")),style:`left:${p[0]}%;top:${p[1]}%`});halos.set(-n,h);H.append(h)}
  const b=el("button",{class:"foco"+cl,"data-n":-n,title:nomG(-n),"aria-label":nomG(-n),"aria-pressed":sel.has(-n),style:`left:${p[0]}%;top:${p[1]}%`},luz,el("span",{},LAMP[n].nombre||n));b._k=guardaK;let a=null;
  b.onclick=()=>{if(!moviendo)alterna([-n])};
  b.onpointerdown=e=>{if(!moviendo||e.button)return;b.setPointerCapture(e.pointerId);const mas=e.shiftKey||e.metaKey,ya=sel.has(-n);if(!ya)ponSel(mas?[...sel,-n]:[-n]);
-  const bs=[...pl.querySelectorAll(".foco")],m=bs.filter(x=>sel.has(+x.dataset.n));a={x:e.clientX,y:e.clientY,antes:copiaPos(),m:m.map(x=>[x,...lee(x)]),o:bs.filter(x=>!m.includes(x)).map(lee),yo:lee(b),mas,ya,movio:false};prueba(-n)};
+  const bs=[...pl.querySelectorAll(".foco")],m=bs.filter(x=>sel.has(+x.dataset.n));a={x:e.clientX,y:e.clientY,antes:copiaPos(),m:m.map(x=>[x,...lee(x)]),o:bs.filter(x=>!m.includes(x)).map(lee),yo:lee(b),mas,ya,movio:false,era:probada===-n};prueba(-n)};
  b.onpointermove=e=>{if(!a||!b.hasPointerCapture(e.pointerId))return;const r=pl.getBoundingClientRect();let dx=(e.clientX-a.x)/r.width*100,dy=(e.clientY-a.y)/r.height*100;if(!a.movio&&Math.hypot(e.clientX-a.x,e.clientY-a.y)<4)return;a.movio=true;
   let gx=null,gy=null;if(!e.altKey){const ix=7/r.width*100,iy=7/r.height*100;let mx=ix,my=iy;a.o.forEach(([x,y])=>{const u=Math.abs(a.yo[0]+dx-x),v=Math.abs(a.yo[1]+dy-y);if(u<mx){mx=u;gx=x}if(v<my){my=v;gy=y}});if(gx!=null)dx=gx-a.yo[0];if(gy!=null)dy=gy-a.yo[1]}
   const xs=a.m.map(q=>q[1]),ys=a.m.map(q=>q[2]);dx=Math.max(1.5-Math.min(...xs),Math.min(98.5-Math.max(...xs),dx));dy=Math.max(1.5-Math.min(...ys),Math.min(98.5-Math.max(...ys),dy));a.m.forEach(([q,x,y])=>pon(q,x+dx,y+dy));guia(pl,gx,gy)};
- const fin=e=>{if(!a)return;const q=a;a=null;finPrueba();guia(pl);if(e.type==="pointercancel"){C.posiciones=JSON.parse(q.antes);return pMapa()}if(q.movio)return apunta(q.antes);if(q.ya)ponSel(q.mas?[...sel].filter(x=>x!==-n):[-n])};b.onpointerup=b.onpointercancel=fin;
+ const fin=e=>{if(!a)return;const q=a;a=null;guia(pl);if(e.type==="pointercancel"){C.posiciones=JSON.parse(q.antes);return pMapa()}if(q.movio)return apunta(q.antes);if(q.era&&!q.mas)return finPrueba();if(q.ya)ponSel(q.mas?[...sel].filter(x=>x!==-n):[-n])};b.onpointerup=b.onpointercancel=fin;
  b.onkeydown=e=>{const d={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key];if(!moviendo||!d)return;e.preventDefault();if(!sel.has(-n))ponSel([-n]);const antes=copiaPos(),k=e.shiftKey?2:.4;[...pl.querySelectorAll(".foco")].filter(x=>sel.has(+x.dataset.n)).forEach(x=>{const q=lee(x);pon(x,q[0]+d[0]*k,q[1]+d[1]*k)});apunta(antes)};pl.append(b)}
 function guia(pl,x,y){pl.querySelectorAll(".guia").forEach(g=>{const v=g.classList.contains("x")?x:y;g.style.display=v==null?"none":"block";if(v!=null)g.style[g.classList.contains("x")?"left":"top"]=v+"%"})}
 /* recuadro de selección sobre el plano; un toque en una zona la elige completa */
 function lazo(pl){pl.onpointerdown=e=>{if(e.button||e.target.closest(".foco")||e.pointerType!=="mouse"&&!moviendo)return;const r=pl.getBoundingClientRect(),x0=e.clientX,y0=e.clientY,mas=e.shiftKey||e.metaKey,z=e.target.closest(".zp");let L=null;pl.setPointerCapture(e.pointerId);
   pl.onpointermove=m=>{if(!L&&Math.hypot(m.clientX-x0,m.clientY-y0)<5)return;if(!L)pl.append(L=el("div",{class:"lazo"}));const a=Math.min(x0,m.clientX)-r.left,b=Math.min(y0,m.clientY)-r.top;Object.assign(L.style,{left:a+"px",top:b+"px",width:Math.abs(m.clientX-x0)+"px",height:Math.abs(m.clientY-y0)+"px"})};
   pl.onpointerup=pl.onpointercancel=u=>{pl.onpointermove=pl.onpointerup=pl.onpointercancel=null;if(L){const q=L.getBoundingClientRect();L.remove();if(u.type==="pointerup"){const d=[...pl.querySelectorAll(".foco")].filter(b=>{const f=b.getBoundingClientRect(),x=f.left+f.width/2,y=f.top+f.height/2;return x>=q.left&&x<=q.right&&y>=q.top&&y<=q.bottom}).map(b=>+b.dataset.n).filter(n=>moviendo||!esLaser(n));ponSel(mas?[...sel,...d]:d)}}
-   else if(u.type==="pointerup"){if(moviendo)ponSel([]);else if(z)alterna(z._ids)}}}}
+   else if(u.type==="pointerup"){if(moviendo){ponSel([]);finPrueba()}else if(z)alterna(z._ids)}}}}
 function enPlano(){const pl=$(".cp");return pl?[...pl.querySelectorAll(".foco")].filter(b=>sel.has(+b.dataset.n)):[]}
 function ordena(reparte){const b=enPlano(),r=$(".cp")&&$(".cp").getBoundingClientRect();if(b.length<(reparte?3:2))return aviso(reparte?"Elige tres luces o más para repartirlas.":"Elige dos luces o más para ponerlas en fila.",true);const antes=copiaPos(),P=b.map(x=>[x,...lee(x)]),an=k=>Math.max(...P.map(q=>q[k]))-Math.min(...P.map(q=>q[k])),hor=an(1)*r.width>=an(2)*r.height;
  if(reparte){const k=hor?1:2;P.sort((x,y)=>x[k]-y[k]);const a=P[0][k],d=(P[P.length-1][k]-a)/(P.length-1);P.forEach((q,i)=>pon(q[0],hor?a+d*i:q[1],hor?q[2]:a+d*i))}
@@ -1798,12 +1799,12 @@ function ordena(reparte){const b=enPlano(),r=$(".cp")&&$(".cp").getBoundingClien
 const ICO={desh:"M8 5L4 9l4 4M4 9h10a5 5 0 0 1 0 10h-4",fila:"M3 12h18M6 9v6M12 9v6M18 9v6",rep:"M4 5v14M20 5v14M9 12h6M9 12l1.500-1.500M9 12l1.500 1.500M15 12l-1.500-1.500M15 12l-1.500 1.500",foco:"M9 18h6M10 21h4M8 14a6 6 0 1 1 8 0c-.7.7-1 1.300-1 2H9c0-.7-.3-1.300-1-2z",cero:"M4 12a8 8 0 1 0 2.500-5.800M4 4v4h4"};
 function acomoda(si){moviendo=si;finPrueba();const c=$(".crear");if(si){yaGrande=c.classList.contains("grande");if(piso==="*"||!planos().includes(piso))piso=planos()[0]||""}c.classList.toggle("grande",si||yaGrande);$("#amplia").textContent=si||yaGrande?"Reducir":"Ampliar";pMapa();cambioSel(true)}
 $("#acomoda").onclick=()=>acomoda(true);$("#listo").onclick=()=>acomoda(false);
-function herramientas(){const b=(id,ico,n,t,f)=>{const x=el("button",{id,title:t,onclick:f});x.innerHTML=`<svg viewBox="0 0 24 24"><path d="${ICO[ico]}"/></svg>`;x.append(n);return x},pr=b("hprueba","foco","Prender al tocar","Mientras oprimes una luz en el plano, la de verdad se prende en blanco. No aplica a láser ni video",()=>{C.probar=C.probar===false;finPrueba();api("config",{probar:C.probar}).catch(e=>aviso(e.message));pHerr()});
+function herramientas(){const b=(id,ico,n,t,f)=>{const x=el("button",{id,title:t,onclick:f});x.innerHTML=`<svg viewBox="0 0 24 24"><path d="${ICO[ico]}"/></svg>`;x.append(n);return x},pr=b("hprueba","foco","Prender al tocar","Al tocar una luz en el plano, la de verdad se prende en blanco hasta que toques otra o un espacio vacío. No aplica a láser ni video",()=>{C.probar=C.probar===false;finPrueba();api("config",{probar:C.probar}).catch(e=>aviso(e.message));pHerr()});
  return el("div",{class:"herr",role:"toolbar","aria-label":"Herramientas para acomodar"},b("desh","desh","Deshacer","Deshacer el último movimiento",()=>{if(!pasos.length)return;C.posiciones=JSON.parse(pasos.pop());api("config",{posiciones:C.posiciones}).catch(e=>aviso(e.message));pMapa()}),el("hr"),
   b("hfila","fila","Poner en fila","Alinea las luces elegidas",()=>ordena(false)),b("hrep","rep","Repartir igual","Deja el mismo espacio entre las luces elegidas",()=>ordena(true)),el("hr"),pr,el("hr"),
   b("hcero","cero","Empezar de cero","Devuelve este plano a como salió. Se puede deshacer",()=>{const a=copiaPos();$$(".cp .foco").forEach(b=>{if(C.posiciones)delete C.posiciones[b._k]});apunta(a);pMapa()}))}
 function pHerr(){const E_=$(".crear");E_.classList.toggle("edita",moviendo);$("#acomoda").style.display=vista==="mapa"&&LUG.length?"":"none";if(!moviendo)return;const n=enPlano().length;$("#seltxt").textContent="Acomodar luces";
- $("#pista").textContent=E.demo?"Estás en demo: lo que muevas aquí no se guarda al salir.":n>1?n+" luces elegidas. Arrastra una y se mueven todas.":"Arrastra cada luz a su sitio; se guarda sola. Para mover varias, enciérralas con el mouse."+(E.estado==="conectado"?"":" Conecta la consola para que se prendan al tocarlas.");
+ $("#pista").textContent=probada!=null?nomG(probada)+" prendida en blanco. Tócala otra vez, o un espacio vacío, para apagarla.":E.demo?"Estás en demo: lo que muevas aquí no se guarda al salir.":n>1?n+" luces elegidas. Arrastra una y se mueven todas.":"Arrastra cada luz a su sitio; se guarda sola. Para mover varias, enciérralas con el mouse."+(E.estado==="conectado"?"":" Conecta la consola para que se prendan al tocarlas.");
  if(!$("#desh"))return;$("#desh").disabled=!pasos.length;$("#hfila").disabled=n<2;$("#hrep").disabled=n<3;$("#hprueba").setAttribute("aria-pressed",C.probar!==false);$("#hprueba").disabled=E.estado!=="conectado"}
 const planos=()=>[...new Set(LUG.map(planoDe).filter(Boolean))];
 const cabZ=z=>el("div",{class:"fila"},el("button",{class:"nz",title:"Elegir toda la zona, sin láser ni video",onclick:()=>alterna(idsZ(z,t=>!NOLUZ.test(t)).length?idsZ(z,t=>!NOLUZ.test(t)):idsZ(z))},z.nombre),...z.tipos.map(t=>el("button",{class:"chi",onclick:()=>alterna(t.ids.map(n=>-n))},t.ids.length+" "+t.tipo)));
@@ -1907,7 +1908,7 @@ $("#gfav").onclick=async()=>{const f=[];for(const r of $$("#edfav .fav")){const 
  if(modo==="cmd")f.push({nombre,modo,cmd:v,confirmar:i[2].checked});else{if(!/^\d+\.\d+$/.test(v))return aviso("«"+nombre+"»: escribe página.ejecutor, por ejemplo 1.120.");f.push({nombre,modo,ejec:v,cmd:"Toggle Executor "+v})}}
  try{carga((await api("config",{favoritos:f})).config);aviso("Botones guardados.",true)}catch(e){aviso(e.message)}};
 function carga(c){C=c;C.looks=C.looks||[];const q=leeLugar(C.lugar||"");LUG=q.Z;LAMP=q.M;if(document.activeElement!==$("#lugar"))$("#lugar").value=C.lugar||"";[...sel].forEach(n=>n<0&&!LAMP[-n]&&sel.delete(n));pRitmo();pMidi();const ids=new Set(C.grupos.map(g=>g.n));[...sel].forEach(n=>n<0||ids.has(n)||sel.delete(n));$("#edfav").replaceChildren();C.favoritos.forEach(filaFav);$("#pag").value=C.pagina||1;pGrupos();pPanel();pVivo();pAire();pLooks();estados()}
-function ver(s){$$("section").forEach(x=>x.classList.toggle("ver",x.id===s));$$("nav button").forEach(b=>b.setAttribute("aria-current",b.dataset.s===s));$("main").scrollTop=0}
+function ver(s){if(s!=="crear")finPrueba();$$("section").forEach(x=>x.classList.toggle("ver",x.id===s));$$("nav button").forEach(b=>b.setAttribute("aria-current",b.dataset.s===s));$("main").scrollTop=0}
 $$("nav button").forEach(b=>b.onclick=()=>ver(b.dataset.s));
 let leyendo=false;
 async function conecta(d){const b=[$("#bcon"),$("#bdemo")];b.forEach(x=>x.disabled=true);$("#bcon").textContent="Conectando…";try{const r=await api("conectar",d);vex={};gm.pinta(null);finNegro();carga(r.config);if(!r.ok)aviso(r.error||"No se pudo conectar.");else{aviso("");await sondeo();if(!C.grupos.length||!C.efectos.length)await importa();ver(C.grupos.length?"vivo":"ajustes")}}catch(e){aviso(e.message)}b.forEach(x=>x.disabled=false);$("#bcon").textContent="Conectar"}
@@ -1978,7 +1979,7 @@ async function sondeo(){if(son)return;son=true;try{const r=await fetch("/api/est
  catch(e){E={estado:"caido"}}finally{son=false}
  const c=E.estado==="conectado",d=$("#est");d.className=c?(E.login==="ok"?"ok":"med"):E.estado==="conectando"?"med":"";d.title=d.lastElementChild.textContent=E.estado==="caido"?"El programa está cerrado":c?(E.demo?"Demo, sin luces reales":E.login==="ok"?"Conectado":"Conectado, login sin confirmar: mira Comandos"):E.estado==="conectando"?"Conectando…":E.error||"Sin conexión";
  const nv=$("#nueva");nv.style.display=E.lista?"":"none";nv.textContent="Reiniciar en "+E.lista;$("#ver").textContent=E.version||"";$("#actmsg").textContent=E.act||"";estados()}
-$("#diag").onclick=async()=>{const ok=n=>n<0&&LAMP[-n]&&!NOLUZ.test(LAMP[-n].tipo),n=[...sel].find(ok)||(Object.keys(LAMP).map(x=>-x).find(ok));if(!n)return aviso("Primero elige una luz en el mapa.",true);const t=$("#diagt");if(!confirm("Voy a prender "+nomG(n)+" en blanco durante 3 segundos para ver qué responde la consola. ¿Listo?"))return;t.textContent="Revisando "+nomG(n)+"…";try{t.textContent=(await api("diagnostico",{n:-n,color:blancoP()})).texto+" Guardé el detalle en ADC-DMX/diagnostico.txt."}catch(e){t.textContent=e.message}};
+$("#diag").onclick=async()=>{const ok=n=>n<0&&LAMP[-n]&&!NOLUZ.test(LAMP[-n].tipo),n=[...sel].find(ok)||(Object.keys(LAMP).map(x=>-x).find(ok));if(!n)return aviso("Primero elige una luz en el mapa.",true);const t=$("#diagt");finPrueba();if(!confirm("Voy a prender "+nomG(n)+" en blanco durante 3 segundos para ver qué responde la consola. ¿Listo?"))return;t.style.display="block";t.textContent="Revisando "+nomG(n)+"…";try{t.textContent=(await api("diagnostico",{n:-n,color:blancoP()})).texto+" Guardé el detalle en ADC-DMX/planos/diagnostico.txt."}catch(e){t.textContent=e.message}};
 setInterval(()=>TOKEN&&sondeo(),700);
 function pidePin(){try{delete sessionStorage.adcpase}catch(e){}$("#entra").classList.add("ver");$("#pin").focus()}
 $("#fpin").onsubmit=async e=>{e.preventDefault();try{const x=await fetch("/api/entrar",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({pin:$("#pin").value})}),j=await x.json();if(!x.ok)throw Error(j.error);TOKEN=j.pase;try{sessionStorage.adcpase=TOKEN}catch(e){}$("#entra").classList.remove("ver");$("#pinmsg").textContent="";arranca()}catch(e){$("#pinmsg").textContent=e.message;$("#pin").value=""}};
