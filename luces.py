@@ -29,7 +29,7 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "5.2.1"
+VERSION = "5.2.2"
 REPO = "Brainwasher77/adc-dmx"
 PUERTO_WEB = int(os.environ.get("LUCES_PUERTO", "8765"))
 PUERTO_MA = 30000
@@ -45,7 +45,7 @@ def config_vacia():
     return {"ip": "", "usuario": "", "pagina": 1, "grupos": [], "macros": [],
             "presets": [], "ejecutores": [], "favoritos": [],
             "looks": [], "efectos": [],
-            "lugar": "", "posiciones": {}, "midi": {}, "ritmo": 50}
+            "lugar": "", "posiciones": {}, "midi": {}, "ritmo": 50, "probar": True}
 
 
 def leer_config():
@@ -552,7 +552,7 @@ class Escena:
     def olvidar(self):
         with self.lock:
             self.base, self.efectos, self.ultimo, self.look = {}, [], {}, ""
-            self.cambio, self.auto = None, None
+            self.cambio, self.auto, self.prueba = None, None, None
 
     def pos(self):
         return self.pos0 + (time.monotonic() - self.t0) * self.bpm / 60.0
@@ -617,6 +617,8 @@ class Escena:
             a, n = self.atributo(e), len(e["grupos"])
             q = 1 if n <= 4 else 5 if n <= 8 else 10     # muchas luces: escalones más grandes, menos comandos
             for g, v in zip(e["grupos"], valores(e, p, self.bpm)):
+                if self.prueba and g == self.prueba[0]:
+                    continue
                 sal[(g, a)] = v if a != "dim" or q == 1 else min(100, int(round(v / float(q))) * q)
         return sal
 
@@ -646,6 +648,23 @@ class Escena:
                 self.base[(g, atributo)] = valor
                 self.ultimo.pop((g, atributo), None)
             self.look = ""
+
+    def probar(self, n=None, color=None):
+        """Prende una lámpara en blanco mientras se toca en el plano, sin cambiar lo que hay al aire."""
+        with self.lock:
+            if self.prueba:
+                self.prueba = None
+                if self.ma.estado == "conectado":
+                    self._rehacer()
+            if not n:
+                return
+            self.ma.comprobar()
+            g = -abs(int(n))
+            cmds = {(g, "dim"): 100}
+            if color:
+                cmds[(g, "p4")] = max(1, min(9999, int(color)))
+            self.ma.enviar_lote(self.comandos(cmds))
+            self.prueba = (g, time.monotonic())
 
     def _cerrar_cambio(self):
         """Si alguien toca algo a mitad de un cambio suave, se completa ya."""
@@ -766,6 +785,10 @@ class Escena:
         """Al cerrar: nada queda a medias ni a oscuras por un efecto congelado."""
         with self.lock:
             self.auto = None
+            try:
+                self.probar()
+            except OSError:
+                pass
             if self.cambio and self.ma.estado == "conectado":
                 try:
                     self._cerrar_cambio()
@@ -792,6 +815,11 @@ class Escena:
         while True:
             espera = 1 / 12.0
             with self.lock:
+                if self.prueba and time.monotonic() - self.prueba[1] > 60:   # por si nadie avisó que la soltaron
+                    try:
+                        self.probar()
+                    except OSError:
+                        pass
                 if self.ma.estado == "conectado" and (self.efectos or self.cambio or self.auto):
                     try:
                         self._avanzar()
@@ -1261,9 +1289,11 @@ class Web(BaseHTTPRequestHandler):
                 else:
                     ma.enviar(cmd)
                 return self._resp(200, {"ok": True})
-            if self.path in ("/api/poner", "/api/soltar", "/api/efecto", "/api/parar", "/api/look", "/api/bpm", "/api/auto"):
+            if self.path in ("/api/poner", "/api/probar", "/api/soltar", "/api/efecto", "/api/parar", "/api/look", "/api/bpm", "/api/auto"):
                 if self.path == "/api/poner":
                     escena.poner(d.get("grupos"), d.get("attr"), d.get("val"))
+                elif self.path == "/api/probar":
+                    escena.probar(d.get("n"), d.get("color"))
                 elif self.path == "/api/soltar":
                     escena.soltar(d.get("grupos"))
                 elif self.path == "/api/efecto":
@@ -1315,6 +1345,8 @@ class Web(BaseHTTPRequestHandler):
                     for k in ("posiciones", "midi"):
                         if isinstance(d.get(k), dict):
                             c[k] = d[k]
+                    if isinstance(d.get("probar"), bool):
+                        c["probar"] = d["probar"]
                     if d.get("ritmo") in (50, 100, 200):
                         c["ritmo"] = escena.limite = d["ritmo"]
                     if not ma.demo:
@@ -1669,7 +1701,7 @@ $("#pcarp").onclick=()=>api("carpeta").catch(e=>aviso(e.message));$("#pleer").on
 $("#amplia").onclick=()=>{const g=$(".crear").classList.toggle("grande");$("#amplia").textContent=g?"Reducir":"Ampliar"};
 const planoDe=z=>Object.keys(PLANOS).find(p=>PLANOS[p][z.nombre])||(PLANOS[z.nombre]&&z.nombre)||(PLANOS[z.piso]&&z.piso)||"";
 /* acomodar luces: se arrastran, se alinean solas y quedan guardadas al soltarlas */
-let yaGrande=false,piso="",pasos=[],probar=false,probada=null;const halos=new Map(),R1=x=>Math.round(x*100)/100,tope=x=>Math.max(1.5,Math.min(98.5,x));
+let yaGrande=false,piso="",pasos=[],probada=null;const halos=new Map(),R1=x=>Math.round(x*100)/100,tope=x=>Math.max(1.5,Math.min(98.5,x));
 const claseL=t=>/atomic|strike|strobe/i.test(t)?" q":/barra/i.test(t)?" b":/video/i.test(t)?" v":/l[aá]ser/i.test(t)?" l":"";
 function marcaSel(){$$(".foco").forEach(b=>b.setAttribute("aria-pressed",sel.has(+b.dataset.n)));$$(".zp").forEach(z=>z.classList.toggle("si",z._ids.length>0&&z._ids.every(n=>sel.has(n))))}
 function ponSel(ids){sel.clear();ids.forEach(n=>sel.add(n));marcaSel();cambioSel()}
@@ -1677,8 +1709,9 @@ const copiaPos=()=>JSON.stringify(C.posiciones||{});
 function apunta(antes){if(antes===copiaPos())return;pasos.push(antes);if(pasos.length>60)pasos.shift();pHerr();api("config",{posiciones:C.posiciones}).catch(e=>aviso("No se guardó la posición. "+e.message))}
 const lee=b=>[parseFloat(b.style.left),parseFloat(b.style.top)];
 function pon(b,x,y){x=R1(tope(x));y=R1(tope(y));b.style.left=x+"%";b.style.top=y+"%";const h=halos.get(+b.dataset.n);if(h){h.style.left=x+"%";h.style.top=y+"%"}(C.posiciones=C.posiciones||{})[b._k]=[x,y]}
-function prueba(n){if(!probar||E.estado!=="conectado"||n>=0||NOLUZ.test(LAMP[-n].tipo)||suyo(n,"dim")!=null||S.efectos.some(e=>e.grupos.includes(n)))return;probada=n;orden("poner",{grupos:[n],attr:"dim",val:100})}
-function finPrueba(){if(probada==null)return;const n=probada;probada=null;orden("soltar",{grupos:[n]})}addEventListener("blur",finPrueba);
+const blancoP=()=>{const B=coloresP().filter(p=>colorDe(p.nombre)[0]==="#ffffff"&&!/warm|c[aá]lid|medium|cold|fr[ií]o|frost|diffus|\d{4}/i.test(p.nombre)),p=B.find(p=>/^\W*(white|blanco)\W*$/i.test(p.nombre))||B[0];return p&&p.n};
+function prueba(n){if(C.probar===false||E.estado!=="conectado"||n>=0||NOLUZ.test(LAMP[-n].tipo))return;probada=n;orden("probar",{n:-n,color:blancoP()})}
+function finPrueba(){if(probada==null)return;probada=null;orden("probar",{})}addEventListener("blur",finPrueba);
 function foco(t,n,p,pl,guardaK,H){const luz=el("i"),cl=claseL(t.tipo);luces.set(-n,luz);
  if(H){const h=el("div",{class:"halo"+(cl||(/beam/i.test(t.tipo)?" h":"")),style:`left:${p[0]}%;top:${p[1]}%`});halos.set(-n,h);H.append(h)}
  const b=el("button",{class:"foco"+cl,"data-n":-n,title:nomG(-n),"aria-label":nomG(-n),"aria-pressed":sel.has(-n),style:`left:${p[0]}%;top:${p[1]}%`},luz,el("span",{},LAMP[n].nombre||n));b._k=guardaK;let a=null;
@@ -1703,13 +1736,13 @@ function ordena(reparte){const b=enPlano(),r=$(".cp")&&$(".cp").getBoundingClien
 const ICO={desh:"M8 5L4 9l4 4M4 9h10a5 5 0 0 1 0 10h-4",fila:"M3 12h18M6 9v6M12 9v6M18 9v6",rep:"M4 5v14M20 5v14M9 12h6M9 12l1.500-1.500M9 12l1.500 1.500M15 12l-1.500-1.500M15 12l-1.500 1.500",foco:"M9 18h6M10 21h4M8 14a6 6 0 1 1 8 0c-.7.7-1 1.300-1 2H9c0-.7-.3-1.300-1-2z",cero:"M4 12a8 8 0 1 0 2.500-5.800M4 4v4h4"};
 function acomoda(si){moviendo=si;finPrueba();const c=$(".crear");if(si){yaGrande=c.classList.contains("grande");if(piso==="*"||!planos().includes(piso))piso=planos()[0]||""}c.classList.toggle("grande",si||yaGrande);$("#amplia").textContent=si||yaGrande?"Reducir":"Ampliar";pMapa();cambioSel(true)}
 $("#acomoda").onclick=()=>acomoda(true);$("#listo").onclick=()=>acomoda(false);
-function herramientas(){const b=(id,ico,n,t,f)=>{const x=el("button",{id,title:t,onclick:f});x.innerHTML=`<svg viewBox="0 0 24 24"><path d="${ICO[ico]}"/></svg>`;x.append(n);return x},pr=b("hprueba","foco","Prender al tocar","Mientras oprimes una luz en el plano, se prende la de verdad. No aplica a láser ni video",()=>{probar=!probar;pHerr()});
+function herramientas(){const b=(id,ico,n,t,f)=>{const x=el("button",{id,title:t,onclick:f});x.innerHTML=`<svg viewBox="0 0 24 24"><path d="${ICO[ico]}"/></svg>`;x.append(n);return x},pr=b("hprueba","foco","Prender al tocar","Mientras oprimes una luz en el plano, la de verdad se prende en blanco. No aplica a láser ni video",()=>{C.probar=C.probar===false;finPrueba();api("config",{probar:C.probar}).catch(e=>aviso(e.message));pHerr()});
  return el("div",{class:"herr",role:"toolbar","aria-label":"Herramientas para acomodar"},b("desh","desh","Deshacer","Deshacer el último movimiento",()=>{if(!pasos.length)return;C.posiciones=JSON.parse(pasos.pop());api("config",{posiciones:C.posiciones}).catch(e=>aviso(e.message));pMapa()}),el("hr"),
   b("hfila","fila","Poner en fila","Alinea las luces elegidas",()=>ordena(false)),b("hrep","rep","Repartir igual","Deja el mismo espacio entre las luces elegidas",()=>ordena(true)),el("hr"),pr,el("hr"),
   b("hcero","cero","Empezar de cero","Devuelve este plano a como salió. Se puede deshacer",()=>{const a=copiaPos();$$(".cp .foco").forEach(b=>{if(C.posiciones)delete C.posiciones[b._k]});apunta(a);pMapa()}))}
 function pHerr(){const E_=$(".crear");E_.classList.toggle("edita",moviendo);$("#acomoda").style.display=vista==="mapa"&&LUG.length?"":"none";if(!moviendo)return;const n=enPlano().length;$("#seltxt").textContent="Acomodar luces";
- $("#pista").textContent=E.demo?"Estás en demo: lo que muevas aquí no se guarda al salir.":n>1?n+" luces elegidas. Arrastra una y se mueven todas.":"Arrastra cada luz a su sitio; se guarda sola. Para mover varias, enciérralas con el mouse.";
- if(!$("#desh"))return;$("#desh").disabled=!pasos.length;$("#hfila").disabled=n<2;$("#hrep").disabled=n<3;$("#hprueba").setAttribute("aria-pressed",probar);$("#hprueba").disabled=E.estado!=="conectado"}
+ $("#pista").textContent=E.demo?"Estás en demo: lo que muevas aquí no se guarda al salir.":n>1?n+" luces elegidas. Arrastra una y se mueven todas.":"Arrastra cada luz a su sitio; se guarda sola. Para mover varias, enciérralas con el mouse."+(E.estado==="conectado"?"":" Conecta la consola para que se prendan al tocarlas.");
+ if(!$("#desh"))return;$("#desh").disabled=!pasos.length;$("#hfila").disabled=n<2;$("#hrep").disabled=n<3;$("#hprueba").setAttribute("aria-pressed",C.probar!==false);$("#hprueba").disabled=E.estado!=="conectado"}
 const planos=()=>[...new Set(LUG.map(planoDe).filter(Boolean))];
 const cabZ=z=>el("div",{class:"fila"},el("button",{class:"nz",title:"Elegir toda la zona, sin láser ni video",onclick:()=>alterna(idsZ(z,t=>!NOLUZ.test(t)).length?idsZ(z,t=>!NOLUZ.test(t)):idsZ(z))},z.nombre),...z.tipos.map(t=>el("button",{class:"chi",onclick:()=>alterna(t.ids.map(n=>-n))},t.ids.length+" "+t.tipo)));
 function filasZ(z,por){const F=[];z.tipos.forEach(t=>{const m=por||(/video/i.test(t.tipo)?3:/barra/i.test(t.tipo)?5:7);for(let i=0;i<t.ids.length;i+=m)F.push([t,t.ids.slice(i,i+m)])});return F}
@@ -1872,7 +1905,7 @@ addEventListener("keydown",e=>{if(e.key.toLowerCase()==="t"&&!e.repeat&&!e.metaK
 /* vista viva: cada grupo y cada tarjeta muestran lo que está pasando */
 const quieto=matchMedia("(prefers-reduced-motion:reduce)");let cuadro=0;
 function anima(){requestAnimationFrame(anima);if(++cuadro%2)return;const p=pos(),fr=p-Math.floor(p);$("#luzb").style.opacity=quieto.matches?.5:Math.max(.15,1-fr*1.5);if(!$("#crear").classList.contains("ver"))return;
- const D={},K={};S.base.forEach(([g,a,v])=>{if(a==="dim")D[g]=v;if(a==="p4")K[g]=v});S.efectos.forEach(e=>{const v=valores(e,e.grupos.length,p,S.bpm);e.grupos.forEach((g,i)=>(ESC.includes(e.tipo)?K:D)[g]=v[i])});
+ const D={},K={};S.base.forEach(([g,a,v])=>{if(a==="dim")D[g]=v;if(a==="p4")K[g]=v});S.efectos.forEach(e=>{const v=valores(e,e.grupos.length,p,S.bpm);e.grupos.forEach((g,i)=>(ESC.includes(e.tipo)?K:D)[g]=v[i])});if(probada!=null){D[probada]=100;delete K[probada]}
  luces.forEach((b,g)=>{const o=D[g]!=null?D[g]/100:K[g]!=null?1:0,c=K[g]!=null?cssP(K[g]):esLaser(g)?"#ace775":"#f4f2f6",h=halos.get(g),f=o.toFixed(2)+c;if(b._f===f)return;b._f=f;b.style.opacity=o;b.style.background=c;if(h){h.style.opacity=o;h.style.setProperty("--c",c)}});
  if(cuadro%20===0)$$(".pisos button").forEach(b=>b.classList.toggle("hay",b._ids.some(n=>D[n]!=null?D[n]>0:K[n]!=null)));
  if(tab==="fx"&&!quieto.matches)prev.forEach(([t,is])=>{const v=valores({tipo:t,tiempos:t==="respirar"||t==="ola"?4:1,min:8,max:100,...DEMO},5,p,S.bpm);is.forEach((x,i)=>{if(ESC.includes(t))x.style.background=CDEMO[v[i]];else x.style.opacity=v[i]/100})})}

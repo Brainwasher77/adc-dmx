@@ -197,6 +197,22 @@ class Pruebas(unittest.TestCase):
         time.sleep(0.3)
         self.assertEqual(self.ma.recibido, ["ClearAll", "Fixture 202 At 70", "Fixture 201 At 10", "Group 5 At 99"])
 
+    def test_probar_lampara(self):
+        self.abrir(); self.conectar()
+        self.api("poner", {"grupos": [-201], "attr": "dim", "val": 30})
+        self.espera(lambda: "Fixture 201 At 30" in self.ma.recibido)
+        self.ma.recibido.clear()
+        self.api("probar", {"n": 201, "color": 7})
+        self.espera(lambda: sorted(self.ma.recibido) == ["Fixture 201 At 100", "Fixture 201 At Preset 4.7"])
+        self.ma.recibido.clear()
+        self.api("probar", {})                      # al soltarla vuelve a como estaba
+        self.espera(lambda: self.ma.recibido == ["ClearAll", "Fixture 201 At 30"])
+        self.ma.recibido.clear()
+        self.api("probar", {}); time.sleep(0.3)
+        self.assertEqual(self.ma.recibido, [])
+        self.api("config", {"probar": False})
+        self.assertIs(self.api("leer", {})["config"]["probar"], False)
+
     def test_cambio_suave(self):
         self.abrir(); self.conectar()
         self.api("look", {"id": "a", "base": [[-1, "dim", 0], [-2, "dim", 80]]})
