@@ -7,7 +7,7 @@ CODIGO = open(os.path.join(RAIZ, "luces.py"), encoding="utf-8").read()
 
 class Consola:
     def __init__(self):
-        self.recibido, self.conexiones = [], []
+        self.recibido, self.conexiones, self.freno, self.falla = [], [], False, False
         self.s = socket.socket()
         self.s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.s.bind(("127.0.0.1", 30000))
@@ -27,6 +27,17 @@ class Consola:
         try:
             for l in c.makefile(encoding="utf-8"):
                 self.recibido.append(l.strip())
+                if "getdmx" in l:
+                    v = 255 if any("Fixture 201 At 100" in x for x in self.recibido) and not self.freno else 0
+                    c.sendall(b"@@D~%d,0,\r\n" % v)
+                elif "Fixture 201'" in l:
+                    c.sendall(b"@@P~1.297\r\n")
+                if "@@F" in l:
+                    c.sendall(b"@@FIN\r\n")
+                    continue
+                if self.falla and l.startswith("Fixture"):
+                    c.sendall(b"Error #72: COMMAND NOT EXECUTED\r\n")
+                    continue
                 c.sendall(b"Logged in as User 'frank'\r\n" if l.startswith("Login") else b"ok\r\n")
         except OSError:
             pass
@@ -212,6 +223,17 @@ class Pruebas(unittest.TestCase):
         self.assertEqual(self.ma.recibido, [])
         self.api("config", {"probar": False})
         self.assertIs(self.api("leer", {})["config"]["probar"], False)
+
+    def test_diagnostico(self):
+        self.abrir(LUCES_INFORMES=tempfile.gettempdir() + "/adc-diag"); self.conectar()
+        self.addCleanup(shutil.rmtree, tempfile.gettempdir() + "/adc-diag", True)
+        self.assertIn("sacó señal para la luz 201 (1.297)", self.api("diagnostico", {"n": 201, "color": 1})["texto"])
+        self.assertEqual(self.ma.recibido.count("ClearAll"), 1)
+        self.ma.freno = True; self.addCleanup(setattr, self.ma, "freno", False)
+        self.assertIn("no cambió", self.api("diagnostico", {"n": 201})["texto"])
+        self.ma.falla = True; self.addCleanup(setattr, self.ma, "falla", False)
+        self.assertIn("Error #72", self.api("diagnostico", {"n": 201})["texto"])
+        self.assertNotIn("secreta9", open(tempfile.gettempdir() + "/adc-diag/diagnostico.txt", encoding="utf-8").read())
 
     def test_cambio_suave(self):
         self.abrir(); self.conectar()

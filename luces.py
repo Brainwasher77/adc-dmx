@@ -29,7 +29,7 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "5.2.2"
+VERSION = "5.2.3"
 REPO = "Brainwasher77/adc-dmx"
 PUERTO_WEB = int(os.environ.get("LUCES_PUERTO", "8765"))
 PUERTO_MA = 30000
@@ -69,6 +69,9 @@ def guardar_config(conf):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(conf, f, ensure_ascii=False, indent=1)
     os.replace(tmp, ARCHIVO)
+
+
+FALLA = re.compile(r"^\W*error\b|unknown (command|object)|illegal|no rights|not allowed|insufficient", re.I)
 
 
 class MA:
@@ -349,6 +352,63 @@ class MA:
             return [x for x in cap if x != "FIN"], "FIN" in cap
         finally:
             self.captura = None
+
+    def diagnosticar(self, n, color=None):
+        """Prende una lámpara tres segundos y mira qué responde la consola y qué sale por DMX."""
+        n = abs(int(n))
+        if not self.leyendo.acquire(False):
+            raise ValueError("la app está leyendo la consola; intenta en un momento")
+        try:
+            self.comprobar()
+            def lua(x, espera=4):
+                sal, ok = self._volcar(x, espera)
+                return sal if ok else sal + ["(sin respuesta completa)"]
+            dmx = lambda a: next(([int(float(v)) for v in x[2:].split(",") if v] for x in lua(
+                "local t='' for i=%d,%d do t=t..tostring(gma.show.getdmx(i) or 0)..',' end gma.feedback('@@D~'..t)" % (a, a + 19)) if x.startswith("D~")), None)
+            partes = lua("local h=g.handle('Fixture %d') if h then gma.feedback('@@P~'..tostring(p.get(h,'patch'))) for i=1,math.min(g.amount(h) or 0,3) do "
+                         "local c=g.handle('Fixture %d.'..i) if c then gma.feedback('@@P~'..tostring(p.get(c,'patch'))) end end else gma.feedback('@@P~noexiste') end" % (n, n))
+            existe = "P~noexiste" not in partes
+            dirs = [d for x in partes if x.startswith("P~") for d in direcciones(x[2:])]
+            a = (dirs[0][0] - 1) * 512 + dirs[0][1] if dirs else None
+            antes = dmx(a) if a else None
+            marca = self.n
+            self.escena.probar(n, color)
+            try:
+                time.sleep(1.2)
+                durante = dmx(a) if a else None
+                time.sleep(1.8)
+            finally:
+                self.escena.probar()
+            time.sleep(0.4)
+            resp = self.desde(marca)
+            fallas = [l["x"] for l in resp if l["t"] == "ma" and FALLA.search(l["x"])]
+            faders = []
+            for i in range(1, 7):
+                faders += lua("local h=g.handle('Executor 1.%d') if h then local t='1.%d '..tostring(g.class(h))..' '..tostring(g.label(h) or g.name(h)) "
+                              "for j=0,(p.amount(h) or 0)-1 do t=t..' | '..tostring(p.name(h,j))..'='..tostring(p.get(h,j)) end gma.feedback('@@E~'..t) end" % (i, i))
+            if fallas:
+                t = "La consola rechazó la orden: " + fallas[0]
+            elif not existe:
+                t = "La consola dice que no existe la luz %d." % n
+            elif not a:
+                t = "La luz %d no tiene dirección DMX en la consola, o no se pudo leer." % n
+            elif not antes or not durante:
+                t = "La consola aceptó la orden, pero no dejó leer la salida DMX."
+            elif antes == durante:
+                t = "La consola aceptó la orden, pero la salida DMX de la luz %d no cambió: algo en la consola la está frenando." % n
+            else:
+                t = "La consola sí sacó señal para la luz %d (%d.%03d). Si no prendió, revisa color, obturador o el cable DMX." % (n, dirs[0][0], dirs[0][1])
+            hoja = ["ADC-DMX %s  %s" % (VERSION, time.strftime("%Y-%m-%d %H:%M:%S")), t, "", "Luz %d  patch %s" % (n, partes),
+                    "DMX antes    %s" % antes, "DMX durante  %s" % durante, "", "Respuestas:"] + ["%s %s" % (l["t"], l["x"]) for l in resp] + ["", "Ejecutores:"] + faders
+            hoja += ["", "Últimos comandos:"] + ["%s %s" % (l["t"], l["x"]) for l in self.desde(0)[-150:] if "login" not in l["x"].lower()]
+            if not self.demo:
+                carpeta = os.path.dirname(carpeta_planos())
+                os.makedirs(carpeta, exist_ok=True)
+                with open(os.path.join(carpeta, "diagnostico.txt"), "w", encoding="utf-8") as f:
+                    f.write("\n".join(hoja) + "\n")
+            return t
+        finally:
+            self.leyendo.release()
 
     def leer_luces(self):
         if not self.leyendo.acquire(False):
@@ -1355,6 +1415,8 @@ class Web(BaseHTTPRequestHandler):
             if self.path == "/api/leer":
                 c = conf_actual()
                 return self._resp(200, {"config": {k: v for k, v in c.items() if k not in ("ip", "usuario")} if self.remota else c})
+            if self.path == "/api/diagnostico":
+                return self._resp(200, {"texto": ma.diagnosticar(d.get("n"), d.get("color"))})
             if self.path == "/api/luces":
                 informe["datos"] = ma.leer_luces()
                 return self._resp(200, {"informe": informe["datos"]})
@@ -1589,7 +1651,7 @@ textarea{width:100%;min-height:170px;background:var(--f);color:var(--t);border:1
  <div class="caja"><div class="cab"><h3 id="seltxt">1. Elige luces</h3><div class="der"><button id="acomoda" class="lim chi solo">Acomodar</button><button id="listo" class="pri chi">Listo</button><button id="amplia" class="lim chi">Ampliar</button><button id="quitar" class="lim chi">Ninguna</button></div></div><p id="pista"></p><div class="tabs" id="vistas" style="margin:0 0 14px"></div><div id="mapa" class="mapa"></div><div id="grupos"></div></div>
  <div class="caja"><h3 style="margin-bottom:12px">2. Dales luz, color o un efecto</h3>
   <div class="fila"><div id="dim" class="fad h"></div><button data-dim="0">0</button><button data-dim="50">50</button><button data-dim="100">Full</button></div>
-  <div class="tabs" id="tabs" role="tablist"></div><div id="panel"></div></div>
+  <div class="tabs" id="tabs" role="tablist"></div><div id="panel"></div><div class="solo" style="margin-top:18px"><button id="diag" class="lim chi">¿No prenden? Revisar</button><p class="nota" id="diagt" style="margin:10px 0 0"></p></div></div>
  <div class="caja air"><div class="cab"><h3>3. Al aire</h3></div><div id="aire"></div>
   <form id="fl" class="solo" style="margin-top:16px"><label class="c">Guardar esto como look<input id="nl" placeholder="Ej.: Infierno rojo" maxlength="40" autocomplete="off"></label><label class="c" style="margin-bottom:12px;display:grid;gap:5px;color:var(--s)">Momento de la noche<select id="ml"></select></label><button class="pri" style="width:100%">Guardar look</button></form></div>
 </div></section>
@@ -1912,10 +1974,11 @@ function anima(){requestAnimationFrame(anima);if(++cuadro%2)return;const p=pos()
 anima();
 let son=false;function estados(){const c=E.estado==="conectado";document.body.classList.toggle("des",!c);$$("#vivo button,#crear button,#fcmd button,#tap,#negro,#soltar2,#seguro,#copia").forEach(b=>{if(!["edl"].includes(b.id)&&!b.closest("#tabs,#vistas,#mapa")&&!["amplia","quitar","acomoda","listo"].includes(b.id))b.disabled=!c&&!(b.closest("#looks")&&edl)});const hp=$("#hprueba");if(hp)hp.disabled=!c;$("#bimp").disabled=!c||leyendo;if($("#lleer").textContent!=="Leyendo…")$("#lleer").disabled=!c}
 async function sondeo(){if(son)return;son=true;try{const r=await fetch("/api/estado?desde="+ult,{headers:{"X-Luces":TOKEN}});if(r.status===403)return REM?pidePin():location.reload();E=await r.json();escena(E.escena);pRemoto(E.remoto);alerta();
- const L=$("#log"),abajo=L.scrollHeight-L.scrollTop-L.clientHeight<40;E.log.forEach(l=>{if(l.n<=ult)return;ult=l.n;L.append(el("div",{class:l.t},(l.t==="yo"?"> ":"")+l.x))});while(L.childElementCount>500)L.firstChild.remove();if(abajo)L.scrollTop=L.scrollHeight}
+ const L=$("#log"),abajo=L.scrollHeight-L.scrollTop-L.clientHeight<40,vieja=!ult;E.log.forEach(l=>{if(l.n<=ult)return;ult=l.n;if(!vieja&&l.t==="ma"&&/^\W*error\b|unknown (command|object)|illegal|no rights|not allowed|insufficient/i.test(l.x))aviso("La consola respondió: "+l.x);L.append(el("div",{class:l.t},(l.t==="yo"?"> ":"")+l.x))});while(L.childElementCount>500)L.firstChild.remove();if(abajo)L.scrollTop=L.scrollHeight}
  catch(e){E={estado:"caido"}}finally{son=false}
  const c=E.estado==="conectado",d=$("#est");d.className=c?(E.login==="ok"?"ok":"med"):E.estado==="conectando"?"med":"";d.title=d.lastElementChild.textContent=E.estado==="caido"?"El programa está cerrado":c?(E.demo?"Demo, sin luces reales":E.login==="ok"?"Conectado":"Conectado, login sin confirmar: mira Comandos"):E.estado==="conectando"?"Conectando…":E.error||"Sin conexión";
  const nv=$("#nueva");nv.style.display=E.lista?"":"none";nv.textContent="Reiniciar en "+E.lista;$("#ver").textContent=E.version||"";$("#actmsg").textContent=E.act||"";estados()}
+$("#diag").onclick=async()=>{const ok=n=>n<0&&LAMP[-n]&&!NOLUZ.test(LAMP[-n].tipo),n=[...sel].find(ok)||(Object.keys(LAMP).map(x=>-x).find(ok));if(!n)return aviso("Primero elige una luz en el mapa.",true);const t=$("#diagt");if(!confirm("Voy a prender "+nomG(n)+" en blanco durante 3 segundos para ver qué responde la consola. ¿Listo?"))return;t.textContent="Revisando "+nomG(n)+"…";try{t.textContent=(await api("diagnostico",{n:-n,color:blancoP()})).texto+" Guardé el detalle en ADC-DMX/diagnostico.txt."}catch(e){t.textContent=e.message}};
 setInterval(()=>TOKEN&&sondeo(),700);
 function pidePin(){try{delete sessionStorage.adcpase}catch(e){}$("#entra").classList.add("ver");$("#pin").focus()}
 $("#fpin").onsubmit=async e=>{e.preventDefault();try{const x=await fetch("/api/entrar",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({pin:$("#pin").value})}),j=await x.json();if(!x.ok)throw Error(j.error);TOKEN=j.pase;try{sessionStorage.adcpase=TOKEN}catch(e){}$("#entra").classList.remove("ver");$("#pinmsg").textContent="";arranca()}catch(e){$("#pinmsg").textContent=e.message;$("#pin").value=""}};
