@@ -86,3 +86,4 @@ python3 -m unittest discover pruebas    # grandMA2 simulado
 - **Revisar show** (en Luces): encuentra luces sin dirección, cruces, nombres que faltan y grupos por rehacer. Guarda una copia antes de corregir.
 - **Oír música**: sigue el tempo con el micrófono del Mac. No graba nada. Pide instalar la ventana nueva una vez.
 - Aviso cuando la consola recibe las órdenes pero no las saca, por ejemplo en Blind.
+- 6.1: los efectos se aplican escogiendo el piso por su plano, con sus zonas y tipos de luz.
