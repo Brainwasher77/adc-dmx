@@ -87,3 +87,10 @@ python3 -m unittest discover pruebas    # grandMA2 simulado
 - **Oír música**: sigue el tempo con el micrófono del Mac. No graba nada. Pide instalar la ventana nueva una vez.
 - Aviso cuando la consola recibe las órdenes pero no las saca, por ejemplo en Blind.
 - 6.1: los efectos se aplican escogiendo el piso por su plano, con sus zonas y tipos de luz.
+
+## Novedades de la 6.2
+
+- **Ritmo**: patrones de 16 pasos (house, reggaetón, salsa, cumbia…) sobre el pulso de rekordbox, con editor propio.
+- **Seguir a rekordbox**: toma el tempo y el pulso por Ableton Link. En rekordbox, modo Performance, prende LINK. Solo escucha; no cambia tu mezcla.
+- **Seguir la energía**: con el micrófono, cambia entre un patrón suave y uno fuerte cuando se va o vuelve el bombo.
+- Ninguna luz destella más de 3 veces por segundo en un patrón: si hay más golpes, se turnan.

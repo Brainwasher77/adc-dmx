@@ -17,8 +17,10 @@ import math
 import os
 import re
 import secrets
+import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -29,7 +31,7 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "6.1.0"
+VERSION = "6.2.0"
 REPO = "Brainwasher77/adc-dmx"
 PUERTO_WEB = int(os.environ.get("LUCES_PUERTO", "8765"))
 PUERTO_MA = 30000
@@ -45,7 +47,7 @@ def config_vacia():
     return {"ip": "", "usuario": "", "pagina": 1, "grupos": [], "macros": [],
             "presets": [], "ejecutores": [], "favoritos": [],
             "looks": [], "efectos": [],
-            "lugar": "", "posiciones": {}, "midi": {}, "ritmo": 50, "probar": True, "lista": [], "seguro": ""}
+            "lugar": "", "posiciones": {}, "midi": {}, "ritmo": 50, "probar": True, "lista": [], "seguro": "", "patrones": [], "link": False, "desfase": 0}
 
 
 def leer_config():
@@ -605,6 +607,7 @@ def servidor_demo():
 ATRIBUTOS = ("dim", "p2", "p3", "p4", "p5", "ef")
 EF_DIM = ("respirar", "ola", "recorrido", "vaiven", "golpe", "chispas")
 EF_COLOR = ("color", "cruzado", "relevo")
+EF_PASOS = ("pasos",)     # patrón de 16 pasos por compás
 EF_MOV = ("mov", "movcruz")     # cambian entre posiciones guardadas en el show
 
 
@@ -615,6 +618,20 @@ def ciclo(ef, bpm):
         while b * 60.0 / bpm < 0.34:
             b *= 2
     return b
+
+
+def golpes(pasos):
+    """Pasos donde empieza un golpe: prendido después de apagado. El compás da la vuelta."""
+    return [i for i, x in enumerate(pasos) if x and not pasos[i - 1]] or ([0] if any(pasos) else [])
+
+
+def reparto(ef, bpm):
+    """En cuántos turnos se reparten los golpes, para que ninguna luz destelle más de 3 veces por segundo."""
+    n, g = len(ef["grupos"]), len(golpes(ef["pasos"]))
+    t = {"juntas": 1, "alterna": 2, "una": n}.get(ef.get("modo"), 1)
+    while g > 1 and g / float(t) > 3 * 240.0 / bpm:      # con una sola luz, se salta golpes
+        t += 1
+    return t
 
 
 def valores(ef, pos, bpm):
@@ -630,6 +647,16 @@ def valores(ef, pos, bpm):
             return [c[(paso + i) % len(c)] for i in range(n)]
         return [c[((paso + n - 1 - i) // n) % len(c)] for i in range(n)]
     lo, hi = ef["min"], ef["max"]
+    if t in EF_PASOS:
+        ps, g = ef["pasos"], golpes(ef["pasos"])
+        q = int(math.floor(pos * 4 + 1e-6))
+        i, vuelta = q % 16, q // 16
+        if not ps[i]:
+            return [lo] * n
+        k = sum(1 for x in g if x <= i) - 1              # -1: el golpe empezó en el compás anterior
+        turnos = reparto(ef, bpm)
+        j = (vuelta * len(g) + k) % turnos
+        return [hi if x % turnos == j else lo for x in range(n)]
     if t in ("respirar", "ola"):
         k = [0.5 - 0.5 * math.cos(2 * math.pi * (f - (float(i) / n if t == "ola" else 0))) for i in range(n)]
     elif t == "golpe":
@@ -765,7 +792,7 @@ class Escena:
         if not self.hist:
             return None
         b, ef, _ = self.hist[-1]
-        return sorted({g for (g, a), v in b.items() if a == "dim" and v} | {g for e in ef if e["tipo"] in EF_DIM for g in e["grupos"]})
+        return sorted({g for (g, a), v in b.items() if a == "dim" and v} | {g for e in ef if e["tipo"] in EF_DIM + EF_PASOS for g in e["grupos"]})
 
     # ---- acciones
     def _quitar(self, grupos, atributo):
@@ -835,7 +862,7 @@ class Escena:
 
     def validar(self, d):
         t = d.get("tipo")
-        if t not in EF_DIM + EF_COLOR + EF_MOV:
+        if t not in EF_DIM + EF_COLOR + EF_MOV + EF_PASOS:
             raise ValueError("efecto desconocido")
         e = {"tipo": t, "grupos": limpiar_grupos(d.get("grupos")),
              "tiempos": max(0.25, min(32.0, float(d.get("tiempos") or 1))),
@@ -848,6 +875,12 @@ class Escena:
             raise ValueError("elige al menos dos colores")
         if t in EF_MOV and len(e["colores"]) < 2:
             raise ValueError("elige al menos dos posiciones")
+        if t in EF_PASOS:
+            ps = d.get("pasos")
+            if not isinstance(ps, list) or len(ps) != 16 or not any(ps):
+                raise ValueError("el patrón no tiene pasos")
+            e.update(pasos=[1 if x else 0 for x in ps], pat=str(d.get("pat") or "")[:40],
+                     modo=d["modo"] if d.get("modo") in ("juntas", "alterna", "una") else "juntas")
         return e
 
     def iniciar(self, d):
@@ -859,7 +892,7 @@ class Escena:
             if viejo:
                 if set(viejo["grupos"]) == set(e["grupos"]):
                     viejo["grupos"] = e["grupos"]      # solo cambió el orden del recorrido
-                viejo.update({k: e[k] for k in ("tiempos", "min", "max", "colores")})
+                viejo.update({k: e[k] for k in ("tiempos", "min", "max", "colores", "pasos", "modo") if k in e})
             else:
                 self.ma.comprobar()
                 self._quitar(e["grupos"], self.atributo(e))
@@ -867,6 +900,32 @@ class Escena:
                 e["id"] = self.n
                 self.efectos.append(e)
             self.look = ""
+
+    def patron(self, filas):
+        """Cambia el patrón entero sin soltar lo demás. Sin filas, lo para."""
+        with self.lock:
+            nuevos = [self.validar(dict(f, tipo="pasos")) for f in (filas or [])[:12]]
+            self.ma.comprobar()
+            self._cerrar_cambio()
+            self._recuerda()
+            antes = {g for e in self.efectos if e["tipo"] in EF_PASOS for g in e["grupos"]}
+            self.efectos = [e for e in self.efectos if e["tipo"] not in EF_PASOS]
+            for e in nuevos:
+                self._quitar(e["grupos"], "dim")
+                self.n += 1
+                e["id"] = self.n
+                self.efectos.append(e)
+            self.look = ""
+            if antes - {g for e in nuevos for g in e["grupos"]}:
+                self._rehacer()
+
+    def sincroniza(self, bpm, tiempo):
+        """Pega el pulso de la app a un reloj de afuera, sin perder en qué tiempo del compás va."""
+        with self.lock:
+            p = self.pos()
+            d = (tiempo - p + 2) % 4 - 2
+            if abs(bpm - self.bpm) > 0.005 or abs(d) > 0.004:
+                self.pos0, self.t0, self.bpm = p + d, time.monotonic(), max(30.0, min(240.0, bpm))
 
     def parar(self, ident=None):
         with self.lock:
@@ -1009,6 +1068,9 @@ class Escena:
                             self._rehacer()
                     except OSError:
                         pass
+                if any(e["tipo"] in EF_PASOS for e in self.efectos):      # despierta justo en el próximo paso
+                    q = self.pos() * 4
+                    espera = min(espera, max(0.004, (math.floor(q) + 1 - q) * 15.0 / self.bpm + 0.001))
             time.sleep(espera)
 
 
@@ -1343,6 +1405,155 @@ class Remoto:
         return {"activo": True, "pin": self.pin, "url": "http://%s:%d" % (mi_ip(), self.srv.server_address[1])}
 
 
+class Enlace(threading.Thread):
+    """Escucha Ableton Link: tempo y pulso de rekordbox y otros programas de la misma red.
+
+    Solo escucha; nunca cambia el tempo de nadie. Formato: github.com/Ableton/link (discovery v1 y link v1).
+    """
+    GRUPO, PUERTO = "224.76.78.75", 20808
+
+    def __init__(self):
+        threading.Thread.__init__(self, daemon=True)
+        self.activo, self.pares, self.error, self.desfase, self.giro = False, {}, "", 0, 0
+        self.sesion, self.dif, self.medidas, self.tmed, self.s, self.u, self.tred, self.redes = None, None, [], 0, None, None, 0, set()
+
+    @staticmethod
+    def micros():
+        return time.monotonic_ns() // 1000
+
+    @staticmethod
+    def partes(b):
+        """Entradas clave-tamaño-valor de un mensaje."""
+        sal, i = {}, 0
+        while i + 8 <= len(b):
+            n = struct.unpack(">I", b[i + 4:i + 8])[0]
+            sal[b[i:i + 4]] = b[i + 8:i + 8 + n]
+            i += 8 + n
+        return sal
+
+    def prender(self, si):
+        self.activo = bool(si)
+        if si and not self.is_alive():
+            self.start()
+
+    def resumen(self):
+        p = self._par()
+        return {"activo": self.activo, "pares": len(self.pares), "listo": bool(self.activo and p and self.dif is not None),
+                "bpm": round(60e6 / p["tl"][0], 2) if p else 0, "error": self.error}
+
+    def _par(self):
+        return next((p for p in list(self.pares.values()) if p["sesion"] == self.sesion), None)
+
+    def _interfaces(self):
+        ips = {"127.0.0.1", mi_ip()}
+        try:
+            ips |= set(re.findall(r"inet (?:addr:)?(\d+\.\d+\.\d+\.\d+)", subprocess.run(["/sbin/ifconfig"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3).stdout.decode("utf-8", "replace")))
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return ips
+
+    def _abrir(self):
+        if not self.s:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_REUSEPORT"):
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            s.bind(("", self.PUERTO))
+            self.s, self.redes = s, set()
+            self.u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.u.bind(("", 0))
+        for ip in self._interfaces() - self.redes:       # el Mac pudo cambiar de red
+            try:
+                self.s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, socket.inet_aton(self.GRUPO) + socket.inet_aton(ip))
+            except OSError:
+                pass
+            self.redes.add(ip)
+        self.tred = time.monotonic()
+
+    def _cerrar(self):
+        for x in (self.s, self.u):
+            if x:
+                x.close()
+        self.s = self.u = None
+        self.pares, self.sesion, self.dif, self.medidas = {}, None, None, []
+
+    def _anuncio(self, b):
+        if len(b) < 20 or b[:8] != b"_asdp_v\x01":
+            return
+        tipo, ttl, nodo = b[8], b[9], b[12:20]
+        if tipo == 3:
+            self.pares.pop(nodo, None)
+        elif tipo in (1, 2):
+            e = self.partes(b[20:])
+            if len(e.get(b"tmln", b"")) != 24 or len(e.get(b"mep4", b"")) != 6:
+                return
+            tl = struct.unpack(">qqq", e[b"tmln"])
+            if tl[0] > 0:
+                self.pares[nodo] = {"tl": tl, "sesion": e.get(b"sess", nodo), "t": time.monotonic() + max(ttl, 2),
+                                    "dir": (socket.inet_ntoa(e[b"mep4"][:4]), struct.unpack(">H", e[b"mep4"][4:])[0])}
+
+    def _respuesta(self, b):
+        t = self.micros()
+        if len(b) < 9 or b[:8] != b"_link_v\x01" or b[8] != 2:
+            return
+        e = self.partes(b[9:])
+        if e.get(b"sess") != self.sesion or len(e.get(b"__gt", b"")) != 8 or len(e.get(b"__ht", b"")) != 8:
+            return
+        ida = struct.unpack(">q", e[b"__ht"])[0]
+        if 0 <= t - ida < 200000:
+            self.medidas.append((t - ida, struct.unpack(">q", e[b"__gt"])[0] - (t + ida) // 2))
+            if len(self.medidas) >= 12:                  # las respuestas más rápidas son las más exactas
+                m = sorted(x[1] for x in sorted(self.medidas)[:5])
+                self.dif, self.medidas, self.tmed = m[2], [], time.monotonic()
+
+    def tiempo(self):
+        """Tempo y pulso de la sesión en este instante, o None."""
+        p = self._par()
+        if not p or self.dif is None:
+            return None
+        mpb, b0, t0 = p["tl"]
+        return 60e6 / mpb, b0 / 1e6 + (self.micros() + self.dif - t0) / float(mpb)
+
+    def uno(self):
+        """Marca este instante como el primer tiempo del compás."""
+        a = self.tiempo() if self.activo else None
+        if a:
+            self.giro = -int(round(a[1])) % 4
+        else:
+            with escena.lock:
+                p = escena.pos()
+                escena.pos0, escena.t0 = p + (round(p / 4.0) * 4 - round(p)), time.monotonic()
+
+    def run(self):
+        while True:
+            if not self.activo:
+                self._cerrar()
+                time.sleep(0.3)
+                continue
+            try:
+                if not self.s or time.monotonic() - self.tred > 10:
+                    self._abrir()
+                self.error = ""
+                for x in select.select([self.s, self.u], [], [], 0.03)[0]:
+                    b = x.recv(2048)
+                    self._anuncio(b) if x is self.s else self._respuesta(b)
+                t = time.monotonic()
+                self.pares = {k: v for k, v in self.pares.items() if v["t"] > t}
+                if not self._par():
+                    cuenta = collections.Counter(v["sesion"] for v in self.pares.values()).most_common(1)
+                    self.sesion, self.dif, self.medidas = cuenta[0][0] if cuenta else None, None, []
+                p = self._par()
+                if p and (self.dif is None or t - self.tmed > 8):
+                    self.u.sendto(b"_link_v\x01\x01" + b"__ht" + struct.pack(">Iq", 8, self.micros()), p["dir"])
+                a = self.tiempo()
+                if a:
+                    escena.sincroniza(a[0], a[1] + self.giro + self.desfase * a[0] / 60000.0)
+            except (OSError, struct.error) as e:
+                self.error = "No pude abrir Link: %s" % (getattr(e, "strerror", None) or e)
+                self._cerrar()
+                time.sleep(2)
+
+
 def mi_ip():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -1356,6 +1567,7 @@ def mi_ip():
 
 remoto = Remoto()
 ma = MA()
+enlace = Enlace()
 informe = {"datos": None}
 escena = ma.escena = Escena(ma)
 act = Actualizador()
@@ -1407,7 +1619,7 @@ class Web(BaseHTTPRequestHandler):
             return self._resp(200, {"estado": ma.estado, "login": ma.login, "error": ma.error,
                                     "demo": ma.demo, "version": VERSION,
                                     "lista": act.lista, "act": act.mensaje,
-                                    "escena": escena.resumen(), "remoto": remoto.resumen() if not self.remota else None,
+                                    "escena": escena.resumen(), "link": enlace.resumen(), "remoto": remoto.resumen() if not self.remota else None,
                                     "log": ma.desde(int(m.group(1)) if m else 0) if not self.remota else []})
         if self.path.startswith("/api/plano"):
             if not self._pase_ok():
@@ -1460,11 +1672,15 @@ class Web(BaseHTTPRequestHandler):
                 else:
                     ma.enviar(cmd)
                 return self._resp(200, {"ok": True})
-            if self.path in ("/api/poner", "/api/probar", "/api/soltar", "/api/efecto", "/api/parar", "/api/look", "/api/bpm", "/api/auto", "/api/deshacer"):
+            if self.path in ("/api/poner", "/api/probar", "/api/soltar", "/api/efecto", "/api/parar", "/api/look", "/api/bpm", "/api/auto", "/api/deshacer", "/api/patron", "/api/uno"):
                 if self.path == "/api/poner":
                     escena.poner(d.get("grupos"), d.get("attr"), d.get("val"), bool(d.get("junto")))
                 elif self.path == "/api/probar":
                     escena.probar(d.get("n"), d.get("color"))
+                elif self.path == "/api/uno":
+                    enlace.uno()
+                elif self.path == "/api/patron":
+                    escena.patron(d.get("filas"))
                 elif self.path == "/api/deshacer":
                     escena.deshacer()
                 elif self.path == "/api/soltar":
@@ -1517,7 +1733,7 @@ class Web(BaseHTTPRequestHandler):
             if self.path == "/api/config":
                 c = conf_actual()
                 with conf_lock:
-                    for k in ("grupos", "macros", "presets", "ejecutores", "favoritos", "looks", "lista"):
+                    for k in ("grupos", "macros", "presets", "ejecutores", "favoritos", "looks", "lista", "patrones"):
                         if isinstance(d.get(k), list):
                             c[k] = d[k]
                     if isinstance(d.get("lugar"), str):
@@ -1527,6 +1743,11 @@ class Web(BaseHTTPRequestHandler):
                             c[k] = d[k]
                     if isinstance(d.get("seguro"), str):
                         c["seguro"] = d["seguro"][:40]
+                    if isinstance(d.get("link"), bool):
+                        c["link"] = d["link"]
+                        enlace.prender(c["link"])
+                    if d.get("desfase") is not None:
+                        c["desfase"] = enlace.desfase = max(-300, min(300, int(d["desfase"])))
                     if isinstance(d.get("probar"), bool):
                         c["probar"] = d["probar"]
                     if d.get("ritmo") in (50, 100, 200):
@@ -1572,7 +1793,7 @@ class Web(BaseHTTPRequestHandler):
 class WebRemota(Web):
     """Lo mismo, para iPad y celular: solo operar. Nada de conexión, ajustes ni comandos libres."""
     remota = True
-    PERMITIDO = {"/api/" + x for x in ("leer", "poner", "soltar", "efecto", "parar", "look", "bpm", "auto", "boton", "cmd", "deshacer")}
+    PERMITIDO = {"/api/" + x for x in ("leer", "poner", "soltar", "efecto", "parar", "look", "bpm", "auto", "boton", "cmd", "deshacer", "patron", "uno")}
     SEGURO = re.compile(r'SpecialMaster "grandmaster"\."grand" At \d{1,3}|Executor \d+\.\d+ At \d{1,3}|(Go|Off) Executor \d+\.\d+|Go Macro \d+')
 
     def _pase_ok(self):
@@ -1762,12 +1983,18 @@ textarea{width:100%;min-height:170px;background:var(--f);color:var(--t);border:1
 #mini.todos{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}#mini .sala{padding:8px}#mini .nz{font-size:12.5px;margin-bottom:6px;display:block}#mini .pto{position:absolute;width:9px;height:9px;border-radius:50%;background:#100d14;border:1px solid #6b6376;transform:translate(-50%,-50%);z-index:3;overflow:hidden}#mini .pto i{position:absolute;inset:0;opacity:0}#mini .halo{width:46%}
 .pps{display:flex;gap:9px;flex-wrap:wrap}.pps button{width:104px;min-height:0;padding:6px;border-radius:13px;border:2px solid transparent;display:grid;gap:5px;justify-items:center;font-size:12.5px;line-height:1.2;background:var(--p2)}.pps button>span{width:100%;height:78px;border-radius:8px;background:#15121a center/contain no-repeat;display:grid;place-items:center;font-size:22px;color:var(--s)}.pps button[aria-pressed=true],.pps button[aria-pressed=true]:hover:not(:disabled){border-color:var(--m);background:var(--m2);color:#fff;font-weight:600}.zzs{display:flex;gap:6px;flex-wrap:wrap;margin-top:9px}.zzs button{min-height:32px;padding:4px 11px;border-radius:16px;font-size:13px}.zzs button[aria-pressed=true]{background:var(--m);color:#1d1126;font-weight:600}
 .pefe{display:grid;gap:4px;margin:0 0 16px;padding:0 0 14px;border-bottom:1px solid var(--l)}.pefe>b{font-size:13.5px;margin-bottom:4px}.pefe>b:not(:first-child){margin-top:10px}#mini .sala{cursor:pointer;border:2px solid transparent}#mini .sala.si{border-color:var(--m)}
+.cu4{display:flex;gap:7px}.cu4 i{width:38px;height:9px;border-radius:5px;background:#453b50}.cu4 i.va{background:var(--v)}.cu4 i:first-child.va{background:var(--m)}.rdos{display:flex;gap:8px;flex-wrap:wrap}.rdos button{min-height:48px}.rdos button[aria-pressed=true]{background:var(--v2);color:var(--v);box-shadow:inset 0 0 0 1px var(--v)}
+.mp{display:grid;grid-template-columns:repeat(16,1fr);gap:2px;width:100%}.mp i{height:6px;border-radius:2px;background:#48404f}.mp i.on{background:var(--m)}.pad.on .mp i{background:#15200a33}.pad.on .mp i.on{background:#15200a}
+.gr{display:grid;grid-template-columns:minmax(150px,auto) minmax(0,1fr) auto;gap:10px 14px;align-items:center}.gr .ps{display:grid;grid-template-columns:repeat(16,minmax(0,1fr));gap:5px}.gr .ps button{min-height:44px;padding:0;border-radius:8px;background:#34303a;min-width:0}.gr .ps button:nth-child(4n+1){background:#443d4c}.gr .ps button[aria-pressed=true]{background:var(--m)}.gr .ps button.ya{box-shadow:0 0 0 2px var(--v)}.gr .sel2{display:flex;gap:6px}.gr select{min-width:0;max-width:130px}
+@media(max-width:820px){.gr{grid-template-columns:minmax(0,1fr) auto}.gr .ps{grid-column:1/-1;gap:3px;margin-bottom:8px}}
+input[type=range]{accent-color:var(--m)}
 #verq{display:none;gap:8px;align-items:center;margin-bottom:12px;background:#c17fed24;border:1px solid var(--m2);border-radius:12px;padding:9px 12px}#verq.ver{display:flex}#verq span{flex:1}.rev{display:grid;gap:10px;margin:0 0 24px}.rev .caja{padding:14px 16px}.rev h4{margin:0 0 4px;font-size:15px}.rev p{margin:0 0 10px;color:var(--s);font-size:14px}.rev .fila{margin-bottom:7px}.rev .fila input{width:190px;max-width:100%}.rev code{min-width:104px}.rev .bien{border-left:3px solid var(--v)}.rev .mal{border-left:3px solid #ffb01f}
 #oir[aria-pressed=true]{background:var(--v2);color:var(--v)}
 @media(max-width:1120px){.show{grid-template-columns:1fr}.sh2{position:static}#mini.todos{grid-template-columns:repeat(auto-fill,minmax(160px,1fr))}}@media(max-width:640px){.ahora .sig{flex:1;min-width:140px}.rap{grid-template-columns:1fr;gap:6px}.rap>span{margin-top:6px}}
 </style></head><body class="des"><div id="entra"><form id="fpin"><h1 style="font:700 22px var(--mono);margin:0">ADC<span style="color:var(--m)">-DMX</span></h1><label for="pin">Escribe el PIN que muestra la app del Mac, en Ajustes</label><input id="pin" inputmode="numeric" maxlength="6" autocomplete="off"><button class="pri">Entrar</button><p id="pinmsg" role="alert" style="margin:0;color:var(--r)"></p></form></div>
 <aside><h1>ADC<b>-DMX</b></h1><nav>
 <button data-s="vivo" aria-label="Show"><svg viewBox="0 0 24 24"><path d="M7 5l11 7-11 7z"/></svg><span>Show</span></button>
+<button data-s="compas" aria-label="Ritmo"><svg viewBox="0 0 24 24"><path d="M4 10v4M8 6v12M12 9v6M16 4v16M20 10v4"/></svg><span>Ritmo</span></button>
 <button data-s="crear" aria-label="Crear"><svg viewBox="0 0 24 24"><path d="M3 12c3-9 6-9 9 0s6 9 9 0"/></svg><span>Crear</span></button>
 <button class="solo" data-s="luces" aria-label="Luces"><svg viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M8 14a6 6 0 1 1 8 0c-.7.7-1 1.300-1 2H9c0-.7-.3-1.300-1-2z"/></svg><span>Luces</span></button>
 <button class="solo" data-s="consola" aria-label="Comandos"><svg viewBox="0 0 24 24"><path d="M5 7l5 5-5 5M13 17h6"/></svg><span>Comandos</span></button>
@@ -1785,6 +2012,14 @@ textarea{width:100%;min-height:170px;background:var(--f);color:var(--t);border:1
  <div class="zona"><div class="cab"><h2>Botones</h2></div><div id="favs" class="rej"></div></div>
  <details><summary>Ejecutores y macros de la consola</summary><div id="execs" class="execs"></div><p class="nota" style="margin:8px 0 16px">«—» es un fader que aún no has movido desde aquí: al tocarlo salta a donde hagas clic.</p><div id="macros" class="rej"></div></details>
  </div><div class="caja sh2" id="zmini"><div class="cab"><h3 id="mtit">En las luces ahora</h3></div><div id="verq"><span></span><button class="chi pri" id="vlanza">Lanzar</button><button class="chi libre" id="vcierra">Cerrar</button></div><div id="mini" class="todos"></div></div></div>
+</section>
+<section id="compas">
+ <div class="ahora"><div class="q"><small id="rfu"></small><div class="nom" id="rbpm"></div><div class="cu4" id="rcu"><i></i><i></i><i></i><i></i></div></div>
+  <div class="rdos"><button id="rlink" class="libre solo" aria-pressed="false">Seguir a rekordbox</button><button id="roir" class="libre solo" aria-pressed="false">Oír música</button><button id="runo" title="Púlsalo justo en el primer golpe del compás">El 1 es ahora</button></div></div>
+ <p class="nota" id="rnota"></p>
+ <div class="zona"><div class="cab"><h2>Patrones</h2><div class="der"><button id="rpara">Parar patrón</button><button id="rnuevo" class="lim chi solo libre">Nuevo patrón</button></div></div><div id="rpis"></div><div class="rap" style="margin-top:14px"><span>Color</span><div class="op col" id="rcol"></div></div><div id="rpat" class="rej" style="margin-top:14px"></div></div>
+ <div class="zona" id="redz"></div>
+ <div class="zona solo"><div class="cab"><h2>Seguir la energía</h2></div><p class="nota" style="margin-top:0">Oye los graves con el micrófono. Cuando el bombo se va, entra el patrón suave; cuando vuelve, el fuerte.</p><div class="fila" id="rene"></div></div>
 </section>
 <section id="crear"><div class="crear">
  <div class="caja"><div class="cab"><h3 id="seltxt">1. Elige luces</h3><div class="der"><button id="acomoda" class="lim chi solo">Acomodar</button><button id="listo" class="pri chi">Listo</button><button id="amplia" class="lim chi">Ampliar</button><button id="quitar" class="lim chi">Ninguna</button></div></div><p id="pista"></p><div class="tabs" id="vistas" style="margin:0 0 14px"></div><div id="mapa" class="mapa"></div><div id="grupos"></div></div>
@@ -1827,7 +2062,7 @@ let TOKEN="__TOKEN__";const REM=__REMOTA__,$=q=>document.querySelector(q),$$=q=>
 const ZONAS=[["Todo",/\btodo|\ball\b/i],["Infierno",/infierno/i],["Purgatorio",/purga|royal|absolut/i],["Cielo",/cielo|ni[nñ]os/i],["Paraíso",/para[ií]so/i],["Inframundo",/inframundo/i],["Tierra",/tierra/i],["Cabina DJ",/cabina|\bdj\b/i],["Escaleras",/escalera/i],["Humo y láser",/humo|l[aá]ser|haze|smoke/i]];
 const COL=[[/fern green/i,"#4f9a3d"],[/white|blanco|open/i,"#ffffff"],[/\bred\b|rojo/i,"#f01818"],[/green|verde/i,"#1fc93a"],[/blue|azul/i,"#1f46ff"],[/cyan|cian/i,"#19dcf0"],[/magenta/i,"#f01fd0"],[/yellow|amarillo/i,"#ffe11f"],[/\blav/i,"#b79bff"],[/orange|naranja/i,"#ff8a14"],[/[aá]mbar|amber/i,"#ffb01f"],[/\buv\b/i,"#5a18d6"],[/pink|rosad/i,"#ff7ab8"],[/\bcto\b/i,"#ffc98a"],[/\bctb\b/i,"#bcdcff"],[/maroon/i,"#7d1024"]];
 const EFS=[["respirar","Respirar","Todas suben y bajan juntas"],["ola","Ola","La luz pasa de una a otra, suave"],["recorrido","Recorrido","Prende una luz a la vez"],["vaiven","Ida y vuelta","Recorre y se devuelve"],["golpe","Golpe","Destello al ritmo que se apaga"],["chispas","Chispas","Una luz al azar en cada tiempo"],["color","Cambio de color","Todas cambian juntas"],["cruzado","Color cruzado","Cada luz con un color distinto"],["relevo","Relevo","El color nuevo entra luz por luz"]],EFM=[["mov","Mover juntas","Todas van a la misma posición"],["movcruz","Cruzar","Cada cabeza va a una posición distinta"]],MOVS=["mov","movcruz"];
-const NEF=Object.fromEntries([...EFS,...EFM].map(e=>[e[0],e[1]])),ESC=["color","cruzado","relevo"],TP={p2:"Posición",p3:"Gobo",p4:"Color",p5:"Beam",ef:"Efecto del show"};
+const NEF=Object.fromEntries([...EFS,...EFM,["pasos","Patrón rítmico"]].map(e=>[e[0],e[1]])),ESC=["color","cruzado","relevo"],TP={p2:"Posición",p3:"Gobo",p4:"Color",p5:"Beam",ef:"Efecto del show"};
 let C={grupos:[],macros:[],presets:[],ejecutores:[],favoritos:[],looks:[],efectos:[],lugar:"",posiciones:{},midi:{}},E={estado:"desconectado"},S={base:[],efectos:[],bpm:120,pos:0,look:""},sel=new Set(),tab="p4",ult=0,vex={},edl=false,verSN=false;
 const aj={tiempos:1,min:0,max:100,colores:[],movs:[],mt:8};
 function el(t,p={},...h){const e=document.createElement(t);for(const k in p){if(k.startsWith("on"))e[k]=p[k];else if(k==="style")e.style.cssText=p[k];else if(p[k]!=null)e.setAttribute(k,p[k])}e.append(...h);return e}
@@ -1871,14 +2106,16 @@ const preset=(t,n)=>C.presets.find(p=>p.tipo===t&&p.n===n),cssP=n=>{const p=pres
 const sinNombre=p=>/^(position|gobo|color|beam)\s+\d+\.\d+$/i.test(p.nombre);
 /* mismas fórmulas que el motor */
 function ciclo(e,b){let t=e.tiempos;if(e.tipo==="golpe"||e.tipo==="respirar")while(t*60/b<.34)t*=2;return t}
-function valores(e,n,pos,bpm){const f=pos/ciclo(e,bpm),p=Math.floor(f),t=e.tipo,mod=(a,b)=>((a%b)+b)%b,A=[...Array(n).keys()];
+const golpes=p=>{const g=p.map((x,i)=>x&&!p[(i+15)%16]?i:-1).filter(i=>i>=0);return g.length?g:p.some(Boolean)?[0]:[]};
+function reparto(e,n,b){const g=golpes(e.pasos).length;let t={juntas:1,alterna:2,una:n}[e.modo]||1;while(g>1&&g/t>720/b)t++;return t}
+function valores(e,n,pos,bpm){if(e.tipo==="pasos"){const g=golpes(e.pasos),q=Math.floor(pos*4+1e-6),i=((q%16)+16)%16,v=Math.floor(q/16);if(!e.pasos[i])return Array(n).fill(e.min);const t=reparto(e,n,bpm),j=(((v*g.length+g.filter(x=>x<=i).length-1)%t)+t)%t;return[...Array(n).keys()].map(x=>x%t===j?e.max:e.min)}const f=pos/ciclo(e,bpm),p=Math.floor(f),t=e.tipo,mod=(a,b)=>((a%b)+b)%b,A=[...Array(n).keys()];
  if(ESC.includes(t)||MOVS.includes(t)){const c=e.colores,m=c.length;return A.map(i=>c[mod(t==="color"||t==="mov"?p:t==="cruzado"||t==="movcruz"?p+i:Math.floor((p+n-1-i)/n),m)])}
  let k;if(t==="respirar"||t==="ola")k=A.map(i=>.5-.5*Math.cos(2*Math.PI*(f-(t==="ola"?i/n:0))));else if(t==="golpe")k=A.map(()=>Math.max(0,1-(f-p)*1.6));
  else{let j;if(t==="recorrido")j=mod(p,n);else if(t==="vaiven"){const m=Math.max(1,2*n-2);j=mod(p,m);if(j>=n)j=m-j}else j=(mod(p,9973)*7919+13)%10007%n;k=A.map(i=>i===j?1:0)}
  return k.map(x=>e.min+(e.max-e.min)*x)}
 /* escena que llega del motor */
 let firma="",tS=performance.now();const pos=()=>S.pos+(performance.now()-tS)/60000*S.bpm;
-function escena(x){S=x;tS=performance.now();if(probada!=null&&x.prueba!==probada&&tS-probT>2500){probada=null;pHerr()}const f=JSON.stringify([x.base,x.efectos,x.look,!!x.auto]);if(document.activeElement!==$("#bpm"))$("#bpm").value=Math.round(x.bpm);if(f!==firma){firma=f;pAire();pPanel();pLooks();sincDim();estados()}else $("#batras").disabled=!x.atras||E.estado!=="conectado"}
+function escena(x){S=x;tS=performance.now();if(probada!=null&&x.prueba!==probada&&tS-probT>2500){probada=null;pHerr()}const f=JSON.stringify([x.base,x.efectos,x.look,!!x.auto]);if(document.activeElement!==$("#bpm"))$("#bpm").value=Math.round(x.bpm);if(f!==firma){firma=f;pAire();pPanel();pLooks();pRitmo();sincDim();estados()}else $("#batras").disabled=!x.atras||E.estado!=="conectado"}
 const suyo=(g,a)=>{const b=S.base.find(x=>x[0]===g&&x[1]===a);return b&&b[2]};
 function sincDim(){if(cola.dim&&cola.dim.b)return;const v=[...sel].map(g=>suyo(g,"dim"));dim.pinta(v.length&&v.every(x=>x===v[0])&&v[0]!=null?v[0]:null)}
 /* lugar: "Piso / Zona: tipo 1-4, 7=Nombre; otro 10" */
@@ -1897,7 +2134,7 @@ function pVistas(){const hay=LUG.length>0;if(!hay)vista="grupos";$("#vistas").st
 function alterna(ids){const t=ids.every(n=>sel.has(n));ids.forEach(n=>t?sel.delete(n):sel.add(n));marcaSel();cambioSel()}
 let PLANOS={},IMG={};
 async function leePlanos(aviso_){try{const h={headers:{"X-Luces":TOKEN}},x=await fetch("/api/planos",h);if(!x.ok)return;const P=(await x.json()).planos;Object.values(IMG).forEach(u=>URL.revokeObjectURL(u.src));IMG={};
-  for(const n in P){const b=await(await fetch("/api/plano/"+encodeURIComponent(n),h)).blob(),i=new Image;i.src=URL.createObjectURL(b);try{await i.decode();IMG[n]={src:i.src,r:i.naturalHeight/i.naturalWidth}}catch(e){delete P[n]}}PLANOS=P;if(vista==="mapa")pMapa();else calculaPos();pMini();pRap();if(tab==="fx")pPanel();estados();const n=Object.keys(P);$("#pmsg").textContent=n.length?"Planos: "+n.join(", ")+".":aviso_?"No encontré imágenes en la carpeta.":""}catch(e){}}
+  for(const n in P){const b=await(await fetch("/api/plano/"+encodeURIComponent(n),h)).blob(),i=new Image;i.src=URL.createObjectURL(b);try{await i.decode();IMG[n]={src:i.src,r:i.naturalHeight/i.naturalWidth}}catch(e){delete P[n]}}PLANOS=P;if(vista==="mapa")pMapa();else calculaPos();pMini();pRap();pRitmo();if(tab==="fx")pPanel();estados();const n=Object.keys(P);$("#pmsg").textContent=n.length?"Planos: "+n.join(", ")+".":aviso_?"No encontré imágenes en la carpeta.":""}catch(e){}}
 $("#pcarp").onclick=()=>api("carpeta").catch(e=>aviso(e.message));$("#pleer").onclick=()=>leePlanos(true);
 $("#amplia").onclick=()=>{const g=$(".crear").classList.toggle("grande");$("#amplia").textContent=g?"Reducir":"Ampliar"};
 const planoDe=z=>Object.keys(PLANOS).find(p=>PLANOS[p][z.nombre])||(PLANOS[z.nombre]&&z.nombre)||(PLANOS[z.piso]&&z.piso)||"";
@@ -1930,8 +2167,8 @@ function lazo(pl){pl.onpointerdown=e=>{if(e.button||e.target.closest(".foco")||e
   pl.onpointermove=m=>{if(!L&&Math.hypot(m.clientX-x0,m.clientY-y0)<5)return;if(!L)pl.append(L=el("div",{class:"lazo"}));const a=Math.min(x0,m.clientX)-r.left,b=Math.min(y0,m.clientY)-r.top;Object.assign(L.style,{left:a+"px",top:b+"px",width:Math.abs(m.clientX-x0)+"px",height:Math.abs(m.clientY-y0)+"px"})};
   pl.onpointerup=pl.onpointercancel=u=>{pl.onpointermove=pl.onpointerup=pl.onpointercancel=null;if(L){const q=L.getBoundingClientRect();L.remove();if(u.type==="pointerup"){const d=[...pl.querySelectorAll(".foco")].filter(b=>{const f=b.getBoundingClientRect(),x=f.left+f.width/2,y=f.top+f.height/2;return x>=q.left&&x<=q.right&&y>=q.top&&y<=q.bottom}).map(b=>+b.dataset.n).filter(n=>moviendo||!esLaser(n));ponSel(mas?[...sel,...d]:d)}}
    else if(u.type==="pointerup"){if(moviendo){ponSel([]);finPrueba()}else if(z)alterna(z._ids)}}}}
-function enPlano(){const pl=$(".cp");return pl?[...pl.querySelectorAll(".foco")].filter(b=>sel.has(+b.dataset.n)):[]}
-function ordena(reparte){const b=enPlano(),r=$(".cp")&&$(".cp").getBoundingClientRect();if(b.length<(reparte?3:2))return aviso(reparte?"Elige tres luces o más para repartirlas.":"Elige dos luces o más para ponerlas en fila.",true);const antes=copiaPos(),P=b.map(x=>[x,...lee(x)]),an=k=>Math.max(...P.map(q=>q[k]))-Math.min(...P.map(q=>q[k])),hor=an(1)*r.width>=an(2)*r.height;
+function enPlano(){const pl=$("#mapa .cp");return pl?[...pl.querySelectorAll(".foco")].filter(b=>sel.has(+b.dataset.n)):[]}
+function ordena(reparte){const b=enPlano(),r=$("#mapa .cp")&&$("#mapa .cp").getBoundingClientRect();if(b.length<(reparte?3:2))return aviso(reparte?"Elige tres luces o más para repartirlas.":"Elige dos luces o más para ponerlas en fila.",true);const antes=copiaPos(),P=b.map(x=>[x,...lee(x)]),an=k=>Math.max(...P.map(q=>q[k]))-Math.min(...P.map(q=>q[k])),hor=an(1)*r.width>=an(2)*r.height;
  if(reparte){const k=hor?1:2;P.sort((x,y)=>x[k]-y[k]);const a=P[0][k],d=(P[P.length-1][k]-a)/(P.length-1);P.forEach((q,i)=>pon(q[0],hor?a+d*i:q[1],hor?q[2]:a+d*i))}
  else{const k=hor?2:1,m=P.reduce((t,q)=>t+q[k],0)/P.length;P.forEach(q=>pon(q[0],hor?q[1]:m,hor?m:q[2]))}apunta(antes)}
 const ICO={desh:"M8 5L4 9l4 4M4 9h10a5 5 0 0 1 0 10h-4",fila:"M3 12h18M6 9v6M12 9v6M18 9v6",rep:"M4 5v14M20 5v14M9 12h6M9 12l1.500-1.500M9 12l1.500 1.500M15 12l-1.500-1.500M15 12l-1.500 1.500",foco:"M9 18h6M10 21h4M8 14a6 6 0 1 1 8 0c-.7.7-1 1.300-1 2H9c0-.7-.3-1.300-1-2z",cero:"M4 12a8 8 0 1 0 2.500-5.800M4 4v4h4"};
@@ -1940,7 +2177,7 @@ $("#acomoda").onclick=()=>acomoda(true);$("#listo").onclick=()=>acomoda(false);
 function herramientas(){const b=(id,ico,n,t,f)=>{const x=el("button",{id,title:t,onclick:f});x.innerHTML=`<svg viewBox="0 0 24 24"><path d="${ICO[ico]}"/></svg>`;x.append(n);return x},pr=b("hprueba","foco","Prender al tocar","Al tocar una luz en el plano, la de verdad se prende en blanco hasta que toques otra o un espacio vacío. No aplica a láser ni video",()=>{C.probar=C.probar===false;finPrueba();api("config",{probar:C.probar}).catch(e=>aviso(e.message));pHerr()});
  return el("div",{class:"herr",role:"toolbar","aria-label":"Herramientas para acomodar"},b("desh","desh","Deshacer","Deshacer el último movimiento",()=>{if(!pasos.length)return;C.posiciones=JSON.parse(pasos.pop());api("config",{posiciones:C.posiciones}).catch(e=>aviso(e.message));pMapa()}),el("hr"),
   b("hfila","fila","Poner en fila","Alinea las luces elegidas",()=>ordena(false)),b("hrep","rep","Repartir igual","Deja el mismo espacio entre las luces elegidas",()=>ordena(true)),el("hr"),pr,el("hr"),
-  b("hcero","cero","Empezar de cero","Devuelve este plano a como salió. Se puede deshacer",()=>{const a=copiaPos();$$(".cp .foco").forEach(b=>{if(C.posiciones)delete C.posiciones[b._k]});apunta(a);pMapa()}))}
+  b("hcero","cero","Empezar de cero","Devuelve este plano a como salió. Se puede deshacer",()=>{const a=copiaPos();$$("#mapa .cp .foco").forEach(b=>{if(C.posiciones)delete C.posiciones[b._k]});apunta(a);pMapa()}))}
 function pHerr(){const E_=$(".crear");E_.classList.toggle("edita",moviendo);$("#acomoda").style.display=vista==="mapa"&&LUG.length?"":"none";if(!moviendo)return;const n=enPlano().length;$("#seltxt").textContent="Acomodar luces";
  $("#pista").textContent=probada!=null?nomG(probada)+" prendida en blanco. Tócala otra vez, o un espacio vacío, para apagarla.":E.demo?"Estás en demo: lo que muevas aquí no se guarda al salir.":n>1?n+" luces elegidas. Arrastra una y se mueven todas.":"Arrastra cada luz a su sitio; se guarda sola. Para mover varias, enciérralas con el mouse."+(E.estado==="conectado"?"":" Conecta la consola para que se prendan al tocarlas.");
  if(!$("#desh"))return;$("#desh").disabled=!pasos.length;$("#hfila").disabled=n<2;$("#hrep").disabled=n<3;$("#hprueba").setAttribute("aria-pressed",C.probar!==false);$("#hprueba").disabled=E.estado!=="conectado"}
@@ -2018,7 +2255,7 @@ function pAire(){const A=$("#aire"),por={};S.base.forEach(([g,a,v])=>(por[g]=por
 $("#soltar2").onclick=()=>orden("soltar",{});
 /* looks */
 const MOM=["Cena","Previa","Fiesta","Show en vivo","Cumpleaños","Cierre"];$("#ml").append(el("option",{value:""},"Sin momento"),...MOM.map(m=>el("option",{},m)));
-let mom="";const PREF={suave:"2",comp:"8",orden:"lr"};try{Object.assign(PREF,JSON.parse(localStorage.adcpref||"{}"))}catch(e){}const pref=(k,v)=>{PREF[k]=v;try{localStorage.adcpref=JSON.stringify(PREF)}catch(e){}};
+let mom="";const PREF={suave:"2",comp:"8",orden:"lr",pSuave:"suave",pFuerte:"house"};try{Object.assign(PREF,JSON.parse(localStorage.adcpref||"{}"))}catch(e){}const pref=(k,v)=>{PREF[k]=v;try{localStorage.adcpref=JSON.stringify(PREF)}catch(e){}};
 const lanza=l=>okLook(l)&&orden("look",{...l,suave:+PREF.suave}),okLook=l=>!lookLaser(l)||okLaserN();
 function pMoms(){const hay=MOM.filter(m=>C.looks.some(l=>l.momento===m)),D=$("#moms");if(mom&&!hay.includes(mom))mom="";D.style.display=C.looks.length?"":"none";const opc=(k,xs,n)=>{const q=el("select",{"aria-label":n,onchange:()=>pref(k,q.value)},...xs.map(([v,t])=>el("option",{value:v},t)));q.value=PREF[k];return q};
  const A=S.auto;D.replaceChildren(...(hay.length?["",...hay].map(m=>el("button",{class:"chi","aria-pressed":mom===m,onclick:()=>{mom=m;pLooks();estados()}},m||"Todos")):[]),el("div",{class:"aut"},el("label",{},"Cambio ",opc("suave",[["0","de golpe"],["1","en 1 s"],["2","en 2 s"],["4","en 4 s"],["8","en 8 s"]],"Duración del cambio")),el("label",{},"cada ",opc("comp",[["4","4 compases"],["8","8 compases"],["16","16 compases"],["32","32 compases"]],"Compases por look")),
@@ -2055,6 +2292,45 @@ function pRap(){const R=$("#rap");$("#zrap").style.display=LUG.length?"":"none";
   ...(cols.length?[el("span",{},"Color"),el("div",{class:"op col"},...cols.map(p=>el("button",{title:p.nombre,"aria-label":p.nombre,"aria-pressed":ids.length>0&&ids.every(n=>suyo(n,"p4")===p.n),style:"background:"+colorDe(p.nombre)[0],onclick:()=>{const luz=ids.filter(n=>!(suyo(n,"dim")>0)&&!S.efectos.some(e=>!ESC.includes(e.tipo)&&!MOVS.includes(e.tipo)&&e.grupos.includes(n)));orden("poner",{grupos:ids,attr:"p4",val:p.n});if(luz.length)orden("poner",{grupos:luz,attr:"dim",val:rz.dim||100,junto:true})}})))]:[]),
   el("span",{},"Movimiento"),el("div",{class:"op"},el("button",{"aria-pressed":!movi&&ids.length>0&&ids.every(n=>suyo(n,"dim")>0),onclick:fijo},"Fija"),...[["respirar",8,25],["ola",4,10],["recorrido",1,0],["vaiven",1,0],["golpe",1,10],["chispas",.5,10]].map(([t,ti,mi])=>el("button",{"aria-pressed":!!movi&&movi.tipo===t,onclick:()=>orden("efecto",{tipo:t,grupos:ordenaPos(ids),tiempos:ti,min:Math.min(mi,rz.dim),max:rz.dim||100,colores:[]})},NEF[t]))),
   el("span",{},"Intensidad"),d,...(V.length?[el("span",{},"Visuales"),el("div",{class:"op"},...V.map(n=>el("button",{"aria-pressed":vOn.includes(n),onclick:()=>{const on=vOn.includes(n);if(on)return orden("soltar",{grupos:V.map(x=>-x)});const o=vOn.filter(x=>x!==n);orden("poner",{grupos:[-n],attr:"dim",val:100});if(o.length)orden("poner",{grupos:o.map(x=>-x),attr:"dim",val:0,junto:true})}},LAMP[n].nombre||n)))]:[]))}
+/* ritmo: patrones de 16 pasos sobre el pulso de rekordbox, la música o el tempo a mano */
+const pp=t=>[...t.replace(/\s/g,"")].map(x=>x==="x"?1:0),QUE=[["todo","Todas las luces",/./],["wash","Wash",/wash|par\b|par led/i],["beam","Beam",/beam/i],["golpe","Atomic y strike",/atomic|strike|strobe/i],["barra","Barras",/barra/i]],MODO=[["juntas","Juntas"],["alterna","Se turnan por mitades"],["una","Una por una"]],fl=(que,t,modo,min)=>({que,pasos:pp(t),modo:modo||"juntas",min:min||0});
+const PATS=[{id:"suave",nombre:"Suave",filas:[fl("wash","xxxxxxx. xxxxxxx.","alterna",15)]},
+ {id:"piso",nombre:"Cuatro al piso",filas:[fl("wash","x...x...x...x...","juntas",10),fl("beam","..x...x...x...x.","alterna")]},
+ {id:"house",nombre:"House",filas:[fl("wash","x...x...x...x...","juntas",10),fl("golpe","....x.......x..."),fl("beam","..x...x...x...x.","una"),fl("barra","x.x.x.x.x.x.x.x.","una")]},
+ {id:"reggaeton",nombre:"Reggaetón",filas:[fl("wash","x...x...x...x...","juntas",10),fl("golpe","...x..x....x..x."),fl("beam","x.......x.......","alterna"),fl("barra","...x..x....x..x.","una")]},
+ {id:"clave",nombre:"Salsa (clave 3-2)",filas:[fl("wash","x..x..x...x.x...","alterna",15),fl("beam","x.......x.......","alterna"),fl("barra","x.x.x.x.x.x.x.x.","una")]},
+ {id:"cumbia",nombre:"Cumbia",filas:[fl("wash","x.......x.......","juntas",20),fl("beam","..x.x.x.x.x.x.x.","una"),fl("barra","x.xxx.xxx.xxx.xx","una")]},
+ {id:"subida",nombre:"Subida",filas:[fl("todo","x.x.x.x.x.x.x.x.","una")]},
+ {id:"golpe",nombre:"Golpe fuerte",filas:[fl("todo","x...x...x...x...","juntas")]}];
+const pats=()=>[...(C.patrones||[]),...PATS.filter(p=>!(C.patrones||[]).some(x=>x.id===p.id))];
+const ri={zonas:new Set(),ed:null};const patVa=()=>{const e=S.efectos.find(e=>e.tipo==="pasos");return e?e.pat:""};
+const riZ=()=>ZL().filter(z=>!ri.zonas.size||ri.zonas.has(z.nombre));
+function filasDe(p){const usadas=new Set(),F=p.filas.map(f=>{const q=QUE.find(x=>x[0]===f.que)||QUE[0],g=riZ().flatMap(z=>idsZ(z,t=>q[2].test(t)&&!NOLUZ.test(t))).filter(n=>!usadas.has(n));g.forEach(n=>usadas.add(n));return{f,g}});return F.filter(x=>x.g.length&&x.f.pasos.some(Boolean)).map(({f,g})=>({grupos:ordenaPos(g),pasos:f.pasos,modo:f.modo,min:f.min||0,max:100,pat:p.id}))}
+async function lanzaPat(p,seguro){if(!LUG.length)return aviso("Primero escribe tus zonas en Ajustes → Zonas y luces del lugar.",true);const F=filasDe(p);if(!F.length)return aviso("En ese piso no hay luces para «"+p.nombre+"».",true);return orden("patron",{filas:F})}
+const paraPat=()=>patVa()&&orden("patron",{filas:[]});
+const rCambia=(zs,pon)=>{zs.forEach(z=>pon?ri.zonas.add(z.nombre):ri.zonas.delete(z.nombre));if(ZL().every(z=>ri.zonas.has(z.nombre)))ri.zonas.clear();rOtra()};
+const rOtra=()=>{const v=patVa(),p=pats().find(p=>p.id===v);pRitmo();if(p)lanzaPat(p)};
+const mini16=p=>el("div",{},...p.filas.slice(0,4).map(f=>el("div",{class:"mp",style:"margin-bottom:3px"},...f.pasos.map(x=>el("i",{class:x?"on":""})))));
+let rVivo=0;function guardaPat(){const p=ri.ed,L=C.patrones||[],i=L.findIndex(x=>x.id===p.id),n=L.slice();i<0?n.push(p):n[i]=p;C.patrones=n;clearTimeout(rVivo);rVivo=setTimeout(async()=>{api("config",{patrones:C.patrones}).catch(e=>aviso(e.message));if(patVa()===p.id&&p.filas.some(f=>f.pasos.some(Boolean)))await lanzaPat(p)},180)}
+function pRitmo(){const va=patVa();[...ri.zonas].forEach(n=>LUG.some(z=>z.nombre===n)||ri.zonas.delete(n));
+ $("#rpis").replaceChildren(...(LUG.length?[pickPiso(z=>ri.zonas.has(z.nombre),rCambia,{on:!ri.zonas.size,solo:!ri.zonas.size,f:()=>{ri.zonas.clear();rOtra()}})]:[el("p",{class:"nota"},"Para usar patrones, escribe tus zonas en Ajustes → Zonas y luces del lugar.")]));
+ $("#rpat").replaceChildren(...pats().map(p=>{const o=el("button",{class:"ojo libre solo","aria-pressed":!!ri.ed&&ri.ed.id===p.id,"aria-label":"Editar «"+p.nombre+"»",title:"Editar",onclick:()=>{ri.ed=ri.ed&&ri.ed.id===p.id?null:JSON.parse(JSON.stringify(p));pRitmo()}});o.innerHTML='<svg viewBox="0 0 24 24"><path d="M4 20l1-4L16 5l3 3L8 19z"/></svg>';return el("div",{class:"padw"},el("button",{class:"pad"+(va===p.id?" on":""),"aria-pressed":va===p.id,onclick:()=>va===p.id?paraPat():lanzaPat(p)},mini16(p),p.nombre,el("small",{},va===p.id?"Sonando. Toca para parar":p.filas.map(f=>(QUE.find(q=>q[0]===f.que)||QUE[0])[1]).join(", "))),o)}));
+ {const ids=riZ().flatMap(z=>idsZ(z,t=>!NOLUZ.test(t))),vi=new Set();$("#rcol").replaceChildren(...coloresP().filter(p=>{const c=colorDe(p.nombre)[0];return!vi.has(c)&&vi.add(c)}).map(p=>el("button",{title:p.nombre,"aria-label":p.nombre,"aria-pressed":ids.length>0&&ids.every(n=>suyo(n,"p4")===p.n),style:"background:"+colorDe(p.nombre)[0],onclick:()=>orden("poner",{grupos:ids,attr:"p4",val:p.n})})));$("#rcol").parentNode.style.display=ids.length&&$("#rcol").children.length?"":"none"}
+ const E_=$("#redz"),p=ri.ed;E_.style.display=p?"":"none";if(p){const el2=(v,ops,f,n)=>{const q=el("select",{"aria-label":n,onchange:()=>{f(q.value);guardaPat();pRitmo()}},...ops.map(o=>el("option",{value:o[0]},o[1])));q.value=v;return q},nom=el("input",{value:p.nombre,maxlength:30,"aria-label":"Nombre del patrón",onchange:()=>{p.nombre=nom.value.trim()||p.nombre;guardaPat();pRitmo()}}),propio=(C.patrones||[]).some(x=>x.id===p.id),base=PATS.some(x=>x.id===p.id);
+  E_.replaceChildren(el("div",{class:"cab"},nom,el("div",{class:"der"},el("button",{class:"chi",onclick:()=>lanzaPat(p)},"Lanzar"),...(propio?[el("button",{class:"chi libre",onclick:()=>{if(!confirm(base?"¿Vuelvo «"+p.nombre+"» a como venía?":"¿Borrar «"+p.nombre+"»?"))return;ri.ed=null;guarda({patrones:C.patrones.filter(x=>x.id!==p.id)}).then(pRitmo)}},base?"Volver al original":"Borrar")]:[]),el("button",{class:"chi pri libre",onclick:()=>{ri.ed=null;pRitmo()}},"Listo"))),
+   el("p",{class:"nota",style:"margin-top:0"},"Cada cuadro es un cuarto de tiempo; los más claros son los tiempos 1, 2, 3 y 4. Si el patrón está sonando, los cambios se ven de una vez."),
+   el("div",{class:"gr"},...p.filas.flatMap((f,i)=>[el("div",{class:"sel2"},el2(f.que,QUE,v=>f.que=v,"Qué luces"),el2(f.modo,MODO,v=>f.modo=v,"Cómo se reparten")),el("div",{class:"ps","data-f":i},...f.pasos.map((x,k)=>el("button",{class:"libre","aria-pressed":!!x,"aria-label":"Paso "+(k+1),onclick:e=>{f.pasos[k]=f.pasos[k]?0:1;e.currentTarget.setAttribute("aria-pressed",!!f.pasos[k]);guardaPat()}}))),el("button",{class:"chi lim libre","aria-label":"Quitar fila",disabled:p.filas.length<2,onclick:()=>{p.filas.splice(i,1);guardaPat();pRitmo()}},"×")])),
+   el("button",{class:"chi lim libre",style:"margin-top:12px",onclick:()=>{if(p.filas.length<6){p.filas.push(fl(["beam","golpe","barra","wash"].find(q=>!p.filas.some(f=>f.que===q))||"todo","................"));guardaPat();pRitmo()}}},"Agregar fila"))}
+ const N=$("#rene"),ops=pats().map(p=>[p.id,p.nombre]),s2=(k,n)=>{const q=el("select",{"aria-label":n,onchange:()=>pref(k,q.value)},...ops.map(o=>el("option",{value:o[0]},o[1])));q.value=PREF[k];return q};N.replaceChildren(el("button",{id:"renb","aria-pressed":ene.on,onclick:()=>energia(!ene.on)},ene.on?"Siguiendo":"Seguir la energía"),"Suave",s2("pSuave","Patrón suave"),"Fuerte",s2("pFuerte","Patrón fuerte"),el("small",{id:"renv",style:"color:var(--s)"}));estados();pReloj()}
+function pReloj(){const k=E.link||{},on=!!C.link;$("#rlink").setAttribute("aria-pressed",on);$("#roir").setAttribute("aria-pressed",!!oido);$("#rbpm").textContent=(Math.round(S.bpm*10)/10).toLocaleString("es")+" BPM";$("#rfu").textContent=k.listo?"Pulso de rekordbox (Link)":on?"Buscando a rekordbox…":oido?"Pulso de la música":"Pulso a mano";
+ const kk=[k.error,k.listo,on,C.desfase===undefined].join();if(pReloj.k===kk)return;pReloj.k=kk;$("#rnota").replaceChildren(...(k.error?[k.error]:on&&!k.listo?["En rekordbox, modo Performance: prende el botón LINK de arriba y también LINK en cada deck. Si está en otro computador, los dos deben estar en la misma red."]:k.listo?[el("label",{class:"solo",style:"display:inline-flex;gap:8px;align-items:center;flex-wrap:wrap"},"Si las luces llegan tarde o temprano, ajusta: ",(()=>{const q=el("input",{type:"range",min:-200,max:200,step:5,value:C.desfase||0,"aria-label":"Ajuste en milisegundos",oninput:()=>{C.desfase=+q.value;t.textContent=tx();clearTimeout(q._t);q._t=setTimeout(()=>api("config",{desfase:+q.value}),150)}}),tx=()=>{const v=C.desfase||0;return v?Math.abs(v)+" ms "+(v>0?"antes":"después"):"sin ajuste"},t=el("span",{},tx());const h=el("span",{style:"display:inline-flex;gap:8px;align-items:center"},q,t);return h})())]:["Para que las luces sigan lo que tocas, pulsa «Seguir a rekordbox»."]))}
+$("#rlink").onclick=()=>{const v=!C.link;if(v&&oido&&!ene.on)callaOido();C.link=v;api("config",{link:v}).catch(e=>aviso(e.message));pReloj()};
+$("#roir").onclick=()=>{if(!oido&&C.link){C.link=false;api("config",{link:false})}$("#oir").click()};$("#runo").onclick=()=>orden("uno",{});$("#rpara").onclick=paraPat;
+$("#rnuevo").onclick=()=>{ri.ed={id:"p"+Date.now().toString(36),nombre:"Mi patrón",filas:[fl("wash","x...x...x...x...","juntas",10)]};guardaPat();pRitmo()};
+/* energía: graves de ahora contra lo más fuerte de los últimos segundos */
+const ene={on:false,rap:0,pico:0,fuerte:null,t:0};
+async function energia(v){ene.on=v;if(v){Object.assign(ene,{rap:0,pico:0,fuerte:null,t:performance.now()});if(!oido)await $("#oir").onclick();if(!oido)ene.on=false}else if(oido&&C.link)callaOido();pRitmo()}
+function pasoEnergia(v,dt){if(!ene.on)return;ene.rap+=(v-ene.rap)*Math.min(1,dt/1.1);ene.pico=Math.max(ene.rap,ene.pico*Math.exp(-dt/45));const t=performance.now(),k=ene.pico>1e-7?ene.rap/ene.pico:0,f=ene.fuerte?k>.3:k>.55;if(t-ene.t<3500||f===ene.fuerte)return;ene.fuerte=f;ene.t=t;const p=pats().find(p=>p.id===(f?PREF.pFuerte:PREF.pSuave));const q=$("#renv");if(q)q.textContent=f?"Ahora: fuerte":"Ahora: suave";if(p&&E.estado==="conectado"&&!negro)lanzaPat(p)}
 /* plano pequeño: lo que está al aire, o un look antes de lanzarlo */
 const mpt=new Map(),mha=new Map();
 function pMini(){const M=$("#mini");M.replaceChildren();mpt.clear();mha.clear();$("#zmini").style.display=LUG.length?"":"none";const punto=(n,pl,H)=>{const[x,y]=posDe(n),cl=claseL(LAMP[n].tipo),i=el("i"),st=`left:${x}%;top:${y}%`,h=el("div",{class:"halo"+(cl||(/beam/i.test(LAMP[n].tipo)?" h":"")),style:st});H.append(h);pl.append(el("div",{class:"pto",style:st,title:nomG(-n)},i));mpt.set(-n,i);mha.set(-n,h)};
@@ -2105,7 +2381,7 @@ $("#masfav").onclick=()=>filaFav();
 $("#gfav").onclick=async()=>{const f=[];for(const r of $$("#edfav .fav")){const i=r.querySelectorAll("input"),modo=r.querySelector("select").value,v=i[1].value.trim(),nombre=i[0].value.trim()||v;if(!v)continue;
  if(modo==="cmd")f.push({nombre,modo,cmd:v,confirmar:i[2].checked});else{if(!/^\d+\.\d+$/.test(v))return aviso("«"+nombre+"»: escribe página.ejecutor, por ejemplo 1.120.");f.push({nombre,modo,ejec:v,cmd:"Toggle Executor "+v})}}
  try{carga((await api("config",{favoritos:f})).config);aviso("Botones guardados.",true)}catch(e){aviso(e.message)}};
-function carga(c){C=c;C.looks=C.looks||[];const q=leeLugar(C.lugar||"");LUG=q.Z;LAMP=q.M;if(document.activeElement!==$("#lugar"))$("#lugar").value=C.lugar||"";[...sel].forEach(n=>n<0&&!LAMP[-n]&&sel.delete(n));pRitmo();pMidi();const ids=new Set(C.grupos.map(g=>g.n));[...sel].forEach(n=>n<0||ids.has(n)||sel.delete(n));$("#edfav").replaceChildren();C.favoritos.forEach(filaFav);$("#pag").value=C.pagina||1;calculaPos();pGrupos();pPanel();pVivo();pAire();pMini();pLooks();estados()}
+function carga(c){C=c;C.looks=C.looks||[];const q=leeLugar(C.lugar||"");LUG=q.Z;LAMP=q.M;if(document.activeElement!==$("#lugar"))$("#lugar").value=C.lugar||"";[...sel].forEach(n=>n<0&&!LAMP[-n]&&sel.delete(n));pRapidez();pMidi();const ids=new Set(C.grupos.map(g=>g.n));[...sel].forEach(n=>n<0||ids.has(n)||sel.delete(n));$("#edfav").replaceChildren();C.favoritos.forEach(filaFav);$("#pag").value=C.pagina||1;calculaPos();pGrupos();pPanel();pVivo();pAire();pMini();pLooks();pRitmo();estados()}
 function ver(s){if(s!=="crear")finPrueba();if(s==="vivo"){calculaPos();pMini()}$$("section").forEach(x=>x.classList.toggle("ver",x.id===s));$$("nav button").forEach(b=>b.setAttribute("aria-current",b.dataset.s===s));$("main").scrollTop=0}
 $$("nav button").forEach(b=>b.onclick=()=>ver(b.dataset.s));
 let leyendo=false;
@@ -2146,7 +2422,7 @@ function pLuces(){$("#lword").style.display=INF?"":"none";if(!INF)return;const L
 /* zonas, copia, rapidez, iPad */
 $("#glugar").onclick=async()=>{const q=leeLugar($("#lugar").value),o=$("#lugarmsg");if(q.mal.length)return o.textContent="Revisa la línea "+q.mal.join(", ")+". Puede ser el formato o una luz repetida.";$("#lugar").blur();vista="mapa";try{carga((await api("config",{lugar:$("#lugar").value})).config);o.textContent=q.Z.length?q.Z.length+" zonas y "+Object.keys(q.M).length+" luces. Míralas en Crear.":"Sin zonas."}catch(e){o.textContent=e.message}};
 $("#copia").onclick=async()=>{if(!confirm("La consola va a guardar el show con un nombre nuevo y a seguir trabajando en esa copia.\n\n¿Guardar copia?"))return;try{const r=await api("copia");aviso("Comando enviado. El show debe llamarse ahora «"+r.nombre+"»: compruébalo en la consola.",true)}catch(e){aviso(e.message)}};
-function pRitmo(){$("#ritmo").replaceChildren(...[[50,"Normal"],[100,"Alta"],[200,"Máxima"]].map(([v,n])=>el("button",{"aria-pressed":(C.ritmo||50)===v,onclick:async()=>{try{C=(await api("config",{ritmo:v})).config;pRitmo()}catch(e){aviso(e.message)}}},n)))}
+function pRapidez(){$("#ritmo").replaceChildren(...[[50,"Normal"],[100,"Alta"],[200,"Máxima"]].map(([v,n])=>el("button",{"aria-pressed":(C.ritmo||50)===v,onclick:async()=>{try{C=(await api("config",{ritmo:v})).config;pRapidez()}catch(e){aviso(e.message)}}},n)))}
 /* código QR, versión 3 con corrección M: caben 42 letras */
 function qr(t){const N=29,d=[...new TextEncoder().encode(t)];if(d.length>42)return null;let bits="0100"+d.length.toString(2).padStart(8,"0")+d.map(x=>x.toString(2).padStart(8,"0")).join("");bits+="0".repeat(Math.min(4,352-bits.length));bits+="0".repeat(-bits.length&7);const W=bits.match(/.{8}/g).map(x=>parseInt(x,2));for(let i=0;W.length<44;i++)W.push(i%2?17:236);
  const mul=(a,b)=>{let z=0;for(let i=7;i>=0;i--){z=z<<1^(z>>7)*285;z^=(b>>i&1)*a}return z},gen=Array(26).fill(0);gen[25]=1;let raiz=1;for(let i=0;i<26;i++){for(let j=0;j<26;j++){gen[j]=mul(gen[j],raiz);if(j<25)gen[j]^=gen[j+1]}raiz=mul(raiz,2)}const R=Array(26).fill(0);W.forEach(b=>{const f=b^R.shift();R.push(0);gen.forEach((c,i)=>R[i]^=mul(c,f))});const T=[...W,...R];
@@ -2161,7 +2437,7 @@ function qr(t){const N=29,d=[...new TextEncoder().encode(t)];if(d.length>42)retu
 let firmaR="";function pRemoto(r){const f=JSON.stringify(r);if(REM||!r||f===firmaR)return;firmaR=f;$("#rem0").replaceChildren(...(r.activo&&/127\.0\.0\.1/.test(r.url)?[el("p",{class:"nota"},"Este Mac no está en ninguna red. Conéctalo al WiFi o al cable del trabajo.")]:r.activo?[el("p",{style:"margin:0 0 10px"},"Escanea con la cámara y entras directo. El otro equipo debe estar en la misma red que este Mac."),qr(r.url+"/#"+r.pin)||"",el("p",{style:"margin:12px 0 6px"},"O abre ",el("code",{},r.url)," y escribe el PIN:"),el("div",{class:"pin"},r.pin),el("p",{class:"nota"},"Quien vea el código puede manejar las luces: no lo dejes a la vista. La conexión no va cifrada: úsala solo en la red del trabajo, nunca en la de invitados.")]:[]),el("button",{onclick:async()=>{try{pRemoto((await api("remoto",{activo:!r.activo})).remoto)}catch(e){aviso(e.message)}}},r.activo?"Apagar acceso":"Permitir acceso"))}
 /* MIDI: lo alimenta la ventana de la app */
 let mdev=null,apr=null;window.midiListo=d=>{mdev=d;pMidi()};
-const DEST=()=>[["sig","Siguiente look"],["ant","Look anterior"],["atras","Deshacer"],["planb","Luz segura"],["tap","Marcar tempo"],["soltar","Soltar todo"],["auto","Parar automático"],...LUG.filter(z=>idsZ(z,t=>!NOLUZ.test(t)).length).map(z=>["zona:"+z.nombre,"Intensidad de "+z.nombre+" (fader)"]),...C.looks.map(l=>["look:"+l.id,"Look "+l.nombre]),...C.favoritos.map(f=>["fav:"+f.nombre,"Botón "+f.nombre])];
+const DEST=()=>[["sig","Siguiente look"],["ant","Look anterior"],["atras","Deshacer"],["planb","Luz segura"],["tap","Marcar tempo"],["uno","El 1 es ahora"],["patpara","Parar patrón"],...pats().map(p=>["pat:"+p.id,"Patrón "+p.nombre]),["soltar","Soltar todo"],["auto","Parar automático"],...LUG.filter(z=>idsZ(z,t=>!NOLUZ.test(t)).length).map(z=>["zona:"+z.nombre,"Intensidad de "+z.nombre+" (fader)"]),...C.looks.map(l=>["look:"+l.id,"Look "+l.nombre]),...C.favoritos.map(f=>["fav:"+f.nombre,"Botón "+f.nombre])];
 function pMidi(){const m=$("#midimsg"),q=$("#mdest"),v=q.value;m.textContent=mdev===null?"Esta función necesita la ventana nueva de la app: repite una vez el comando de instalación.":mdev.length?"Conectado: "+mdev.join(", ")+". Elige qué controlar, pulsa Asignar y mueve un control.":"No veo ningún controlador. Conéctalo por USB y ponlo en modo MIDI.";$("#midiadd").style.display=mdev&&mdev.length?"":"none";
  q.replaceChildren(...DEST().map(([k,n])=>el("option",{value:k},n)));if(v)q.value=v;$("#mapr").textContent=apr?"Mueve el control…":"Asignar control";const N=Object.fromEntries(DEST());
  $("#mlista").replaceChildren(...Object.entries(C.midi||{}).map(([k,d])=>el("div",{class:"it"},el("b",{},N[d]||"Ya no existe"),el("small",{},"Control "+k),el("button",{class:"chi lim",onclick:()=>{const x={...C.midi};delete x[k];guardaM(x)}},"Quitar"))))}
@@ -2170,12 +2446,12 @@ $("#mapr").onclick=()=>{apr=apr?null:$("#mdest").value;pMidi()};
 window.midi=(s,n,v)=>{const suelto=(s&240)===128||(s&240)===144&&!v,k=((s&240)===128?s+16:s)+":"+n;if(apr){if(suelto)return;const d=apr;apr=null;return guardaM({...C.midi,[k]:d})}const d=(C.midi||{})[k];if(!d||E.estado!=="conectado")return;const x=d.slice(d.indexOf(":")+1);
  if(d.startsWith("zona:")){const z=LUG.find(z=>z.nombre===x);if(z)suave("z"+x,"poner",{grupos:idsZ(z,t=>!NOLUZ.test(t)),attr:"dim",val:Math.round(v/127*100)});return}
  if(d.startsWith("fav:")){const f=C.favoritos.find(f=>f.nombre===x);if(!f)return;if(/l[aá]ser/i.test(f.nombre))return suelto||aviso("El láser solo se prende con el mouse.",true);if(f.modo==="hold")return suelto?suelta():aprieta(document.createElement("i"),f.ejec);if(suelto||!v)return;return f.modo==="onoff"?manda("Go Executor "+f.ejec):f.confirmar||PELIGRO.test(f.cmd)?aviso("Ese botón pide confirmar: lánzalo con el mouse.",true):manda(f.cmd)}
- if(suelto||!v)return;if(d==="tap")return tap();if(d==="sig")return paso(1,true);if(d==="ant")return paso(-1,true);if(d==="planb")return planB();if(d==="atras")return S.atras&&S.atras.some(esLaser)?aviso("Eso tiene láser: deshazlo con el mouse.",true):orden("deshacer");if(d==="soltar")return orden("soltar",{});if(d==="auto")return orden("auto",{});const l=C.looks.find(l=>l.id===x);if(l)lookLaser(l)?aviso("Ese look tiene láser: lánzalo con el mouse.",true):S.look===l.id?orden("soltar",{}):orden("look",{...l,suave:+PREF.suave})};
+ if(suelto||!v)return;if(d==="tap")return tap();if(d==="sig")return paso(1,true);if(d==="uno")return orden("uno",{});if(d==="patpara")return paraPat();if(d.startsWith("pat:")){const p=pats().find(p=>"pat:"+p.id===d);return p&&(patVa()===p.id?paraPat():lanzaPat(p))}if(d==="ant")return paso(-1,true);if(d==="planb")return planB();if(d==="atras")return S.atras&&S.atras.some(esLaser)?aviso("Eso tiene láser: deshazlo con el mouse.",true):orden("deshacer");if(d==="soltar")return orden("soltar",{});if(d==="auto")return orden("auto",{});const l=C.looks.find(l=>l.id===x);if(l)lookLaser(l)?aviso("Ese look tiene láser: lánzalo con el mouse.",true):S.look===l.id?orden("soltar",{}):orden("look",{...l,suave:+PREF.suave})};
 /* comandos */
 const hist=[];let hi=0;$("#cmd").addEventListener("paste",e=>{const t=(e.clipboardData.getData("text")||"").split(/[\r\n]+/).map(x=>x.trim()).filter(Boolean);if(t.length<2)return;e.preventDefault();if(confirm("¿Enviar estos "+t.length+" comandos, uno por uno?\n\n"+t.join("\n")))t.forEach(c=>{hist.push(c);manda(c)});hi=hist.length});$("#fcmd").onsubmit=e=>{e.preventDefault();const c=$("#cmd").value.trim();if(c&&corre(c)){hist.push(c);hi=hist.length;$("#cmd").value=""}};
 $("#cmd").onkeydown=e=>{if(e.key==="ArrowUp"&&hi>0){e.preventDefault();$("#cmd").value=hist[--hi]}else if(e.key==="ArrowDown"&&hi<hist.length){e.preventDefault();$("#cmd").value=hist[++hi]||""}};
 /* tempo */
-let taps=[];function tap(){const t=performance.now();taps=taps.filter(x=>t-x<2500).slice(-7);if(taps.length&&t-taps[taps.length-1]>2000)taps=[];taps.push(t);if(taps.length>2)orden("bpm",{bpm:Math.max(30,Math.min(240,60000*(taps.length-1)/(t-taps[0]))),ahora:true})}
+let taps=[];function tap(){if(E.link&&E.link.listo)return aviso("El tempo lo está poniendo rekordbox. Para marcarlo a mano, apaga «Seguir a rekordbox» en Ritmo.",true);const t=performance.now();taps=taps.filter(x=>t-x<2500).slice(-7);if(taps.length&&t-taps[taps.length-1]>2000)taps=[];taps.push(t);if(taps.length>2)orden("bpm",{bpm:Math.max(30,Math.min(240,60000*(taps.length-1)/(t-taps[0]))),ahora:true})}
 $("#tap").onpointerdown=tap;$("#tap").onkeydown=e=>{if((e.key==="Enter"||e.key===" ")&&!e.repeat)tap()};
 $("#bpm").onchange=e=>{const v=+e.target.value;if(v)orden("bpm",{bpm:v});e.target.blur()};
 addEventListener("keydown",e=>{if(e.key.toLowerCase()==="t"&&!e.repeat&&!e.metaKey&&!e.ctrlKey&&!e.altKey&&!/INPUT|SELECT/.test(e.target.tagName))tap()});
@@ -2184,16 +2460,16 @@ const MICRO="__MICRO__"==="si";let oido=null;
 function tempoDe(env,fr){const n=env.length,m=env.reduce((a,b)=>a+b,0)/n,x=env.map(v=>v-m),ac=l=>{let t=0;const a=Math.floor(l),f=l-a;for(let i=0;i+a+1<n;i++)t+=x[i]*(x[i+a]*(1-f)+x[i+a+1]*f);return t/(n-a)};let mejor=0,bp=0,tot=ac(0);if(!(tot>0))return null;
  for(let b=70;b<=180;b+=.25){const l=fr*60/b;if(l*4+2>n)continue;const p=(ac(l)+ac(l*2)*.8+ac(l*4)*.8)*Math.exp(-.5*Math.pow(Math.log2(b/122)/.6,2));if(p>mejor){mejor=p;bp=b}}if(!bp||mejor<tot*.25)return null;
  const l=fr*60/bp;let fase=0,mf=-1;for(let f=0;f<l;f+=.5){let t=0;for(let k=n-1-f;k>=0;k-=l)t+=env[Math.round(k)]||0;if(t>mf){mf=t;fase=f}}return{bpm:bp,hace:fase/fr}}
-function callaOido(t){if(!oido)return;const o=oido;oido=null;o.flujo.getTracks().forEach(x=>x.stop());o.ctx.close();$("#oir").setAttribute("aria-pressed",false);$("#oir").textContent="Oír música";if(t)aviso(t,true)}
+function callaOido(t){if(!oido)return;const o=oido;oido=null;o.flujo.getTracks().forEach(x=>x.stop());o.ctx.close();$("#oir").setAttribute("aria-pressed",false);$("#oir").textContent="Oír música";if(ene.on){ene.on=false;pRitmo()}else pReloj();if(t)aviso(t,true)}
 $("#oir").onclick=async()=>{if(oido)return callaOido();if(!MICRO)return aviso("Para oír la música hay que reinstalar la app una vez con el comando de instalación.",true);if(!navigator.mediaDevices)return aviso("Este equipo no deja usar el micrófono.");
  try{const flujo=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}}),ctx=new(window.AudioContext||window.webkitAudioContext)();await ctx.resume();const src=ctx.createMediaStreamSource(flujo),lp=ctx.createBiquadFilter(),sp=ctx.createScriptProcessor(512,1,1),cero=ctx.createGain();lp.type="lowpass";lp.frequency.value=160;cero.gain.value=0;src.connect(lp);lp.connect(sp);sp.connect(cero);cero.connect(ctx.destination);
-  const fr=ctx.sampleRate/512,max=Math.round(fr*8),env=[];let ant=-9,k=0,ult3=[];oido={flujo,ctx};$("#oir").setAttribute("aria-pressed",true);$("#oir").textContent="Oyendo…";
-  sp.onaudioprocess=e=>{if(!oido)return;const d=e.inputBuffer.getChannelData(0);let t=0;for(let i=0;i<d.length;i++)t+=d[i]*d[i];const n=Math.log10(t/d.length+1e-7);env.push(Math.max(0,n-ant));ant=n;if(env.length>max)env.shift();if(env.length<max*.7||++k%Math.round(fr)!==0)return;const ahora=performance.now(),r=tempoDe(env,fr);if(!r){$("#oir").textContent="Buscando ritmo…";ult3=[];return}ult3.push(r.bpm);if(ult3.length>3)ult3.shift();if(ult3.length<3||Math.max(...ult3)-Math.min(...ult3)>2.5)return;
+  const fr=ctx.sampleRate/512,max=Math.round(fr*8),env=[];let ant=-9,k=0,ult3=[];oido={flujo,ctx};$("#oir").setAttribute("aria-pressed",true);$("#oir").textContent="Oyendo…";pReloj();
+  sp.onaudioprocess=e=>{if(!oido)return;const d=e.inputBuffer.getChannelData(0);let t=0;for(let i=0;i<d.length;i++)t+=d[i]*d[i];pasoEnergia(t/d.length,512/ctx.sampleRate);if(C.link){env.length=0;$("#oir").textContent="Oyendo…";return}const n=Math.log10(t/d.length+1e-7);env.push(Math.max(0,n-ant));ant=n;if(env.length>max)env.shift();if(env.length<max*.7||++k%Math.round(fr)!==0)return;const ahora=performance.now(),r=tempoDe(env,fr);if(!r){$("#oir").textContent="Buscando ritmo…";ult3=[];return}ult3.push(r.bpm);if(ult3.length>3)ult3.shift();if(ult3.length<3||Math.max(...ult3)-Math.min(...ult3)>2.5)return;
    const b=ult3.slice().sort((a,b)=>a-b)[1],per=60000/b;$("#oir").textContent="Sigue "+Math.round(b);if(E.estado!=="conectado"||negro)return;let en=per-(r.hace*1000)%per;while(en<40)en+=per;setTimeout(()=>{if(oido)orden("bpm",{bpm:Math.round(b*10)/10,ahora:true})},Math.max(0,en-(performance.now()-ahora)-15))}}
  catch(e){callaOido();aviso("No pude usar el micrófono. Dale permiso en Ajustes del Sistema → Privacidad → Micrófono.")}};
 /* vista viva: cada grupo y cada tarjeta muestran lo que está pasando */
 const quieto=matchMedia("(prefers-reduced-motion:reduce)");let cuadro=0;
-function anima(){requestAnimationFrame(anima);if(++cuadro%2)return;const p=pos(),fr=p-Math.floor(p);$("#luzb").style.opacity=quieto.matches?.5:Math.max(.15,1-fr*1.5);const enShow=$("#vivo").classList.contains("ver");if(!enShow&&!$("#crear").classList.contains("ver"))return;
+function anima(){requestAnimationFrame(anima);if(++cuadro%2)return;const p=pos(),fr=p-Math.floor(p);$("#luzb").style.opacity=quieto.matches?.5:Math.max(.15,1-fr*1.5);if($("#compas").classList.contains("ver")){const t=((Math.floor(p)%4)+4)%4,q=((Math.floor(p*4)%16)+16)%16;[...$("#rcu").children].forEach((x,i)=>x.classList.toggle("va",i===t));if(ri.ed)$$("#redz .ps").forEach(f=>[...f.children].forEach((b,i)=>b.classList.toggle("ya",i===q)));return}const enShow=$("#vivo").classList.contains("ver");if(!enShow&&!$("#crear").classList.contains("ver"))return;
  const est=(base,efs)=>{const D={},K={};base.forEach(([g,a,v])=>{if(a==="dim")D[g]=v;if(a==="p4")K[g]=v});efs.forEach(e=>{if(MOVS.includes(e.tipo))return;const v=valores(e,e.grupos.length,p,S.bpm);e.grupos.forEach((g,i)=>(ESC.includes(e.tipo)?K:D)[g]=v[i])});return[D,K]};
  const pinta=(m,hs,D,K)=>m.forEach((b,g)=>{const o=D[g]!=null?D[g]/100:K[g]!=null?1:0,c=K[g]!=null?cssP(K[g]):esLaser(g)?"#ace775":"#f4f2f6",h=hs.get(g),f=o.toFixed(2)+c;if(b._f===f)return;b._f=f;b.style.opacity=o;b.style.background=c;if(h){h.style.opacity=o;h.style.setProperty("--c",c)}});
  if(enShow){const[D,K]=verL?est(verL.base,verL.efectos):est(S.base,S.efectos);return pinta(mpt,mha,D,K)}
@@ -2202,7 +2478,7 @@ function anima(){requestAnimationFrame(anima);if(++cuadro%2)return;const p=pos()
  if(tab==="fx"&&!quieto.matches)prev.forEach(([t,is])=>{const v=valores({tipo:t,tiempos:t==="respirar"||t==="ola"?4:1,min:8,max:100,...DEMO},5,p,S.bpm);is.forEach((x,i)=>{if(ESC.includes(t))x.style.background=CDEMO[v[i]];else x.style.opacity=v[i]/100})})}
 anima();
 let son=false;function estados(){const c=E.estado==="conectado";document.body.classList.toggle("des",!c);$$("#vivo button,#crear button,#fcmd button,#tap,#negro,#soltar2,#seguro,#copia").forEach(b=>{if(!["edl"].includes(b.id)&&!b.closest("#tabs,#vistas,#mapa")&&!["amplia","quitar","acomoda","listo"].includes(b.id))b.disabled=b.id==="batras"?!c||!S.atras:!c&&!b.classList.contains("libre")&&!(b.closest("#looks")&&edl)});const hp=$("#hprueba");if(hp)hp.disabled=!c;$("#bimp").disabled=!c||leyendo;if($("#lleer").textContent!=="Leyendo…")$("#lleer").disabled=!c}
-async function sondeo(){if(son)return;son=true;try{const r=await fetch("/api/estado?desde="+ult,{headers:{"X-Luces":TOKEN}});if(r.status===403)return REM?pidePin():location.reload();E=await r.json();escena(E.escena);pRemoto(E.remoto);alerta();
+async function sondeo(){if(son)return;son=true;try{const r=await fetch("/api/estado?desde="+ult,{headers:{"X-Luces":TOKEN}});if(r.status===403)return REM?pidePin():location.reload();E=await r.json();escena(E.escena);pRemoto(E.remoto);alerta();if($("#compas").classList.contains("ver"))pReloj();
  const L=$("#log"),abajo=L.scrollHeight-L.scrollTop-L.clientHeight<40,vieja=!ult;E.log.forEach(l=>{if(l.n<=ult)return;ult=l.n;if(!vieja&&l.t==="ma"&&/^\W*error\b|unknown (command|object)|illegal|no rights|not allowed|insufficient/i.test(l.x))aviso("La consola respondió: "+l.x);if(!vieja&&l.t==="av")aviso(l.x);L.append(el("div",{class:l.t},(l.t==="yo"?"> ":"")+l.x))});while(L.childElementCount>500)L.firstChild.remove();if(abajo)L.scrollTop=L.scrollHeight}
  catch(e){E={estado:"caido"}}finally{son=false}
  const c=E.estado==="conectado",d=$("#est");d.className=c?(E.login==="ok"?"ok":"med"):E.estado==="conectando"?"med":"";d.title=d.lastElementChild.textContent=E.estado==="caido"?"El programa está cerrado":c?(E.demo?"Demo, sin luces reales":E.login==="ok"?"Conectado":"Conectado, login sin confirmar: mira Comandos"):E.estado==="conectando"?"Conectando…":E.error||"Sin conexión";
@@ -2247,6 +2523,8 @@ def main():
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
     threading.Thread(target=ma.vigilar, daemon=True).start()
     threading.Thread(target=escena.girar, daemon=True).start()
+    enlace.desfase = conf.get("desfase") or 0
+    enlace.prender(conf.get("link"))
     if act.carpeta:
         threading.Thread(target=act.siempre, daemon=True).start()
     if os.environ.get("LUCES_PADRE"):

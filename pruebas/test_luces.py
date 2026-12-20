@@ -1,8 +1,10 @@
 """Pruebas con un grandMA2 simulado. Uso: python3 -m unittest discover pruebas"""
-import hashlib, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, unittest, urllib.error, urllib.request
+import hashlib, json, os, re, shutil, socket, struct, subprocess, sys, tempfile, threading, time, unittest, urllib.error, urllib.request
 
 RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CODIGO = open(os.path.join(RAIZ, "luces.py"), encoding="utf-8").read()
+sys.path.insert(0, RAIZ)
+import luces  # noqa: E402
 
 
 class Consola:
@@ -258,6 +260,45 @@ class Pruebas(unittest.TestCase):
         self.assertTrue(self.api("conectar", {"demo": True})["ok"])
         c = self.api("importar", {"pagina": 1})["cuenta"]
         self.assertTrue(c["grupos"] and c["presets"] and c["ejecutores"], c)
+
+    def test_patron(self):
+        piso = {"tipo": "pasos", "tiempos": 1, "grupos": [-1, -2], "min": 0, "max": 100, "modo": "juntas", "pasos": [1, 0, 0, 0] * 4}
+        v = lambda e, paso, bpm=120: luces.valores(e, paso / 4.0, bpm)
+        self.assertEqual([v(piso, i) for i in range(5)], [[100, 100], [0, 0], [0, 0], [0, 0], [100, 100]])
+        rapido = dict(piso, pasos=[1, 0] * 8)        # 8 golpes por compás a 128: se turnan para no destellar
+        self.assertEqual([v(rapido, i, 128) for i in (0, 2, 4)], [[100, 0], [0, 100], [100, 0]])
+        self.assertEqual([sum(v(dict(rapido, grupos=[-1]), i, 128)) for i in (0, 2, 4, 6)], [100, 0, 100, 0])
+        self.assertEqual(v(dict(piso, pasos=[1] * 16), 37), [100, 100])
+        self.abrir(); self.conectar()
+        self.api("poner", {"grupos": [-1, -2], "attr": "p4", "val": 3})
+        e = self.api("patron", {"filas": [dict(piso, pat="piso"), dict(piso, grupos=[-5], pasos=[0, 0, 1, 0] * 4)]})["escena"]
+        self.assertEqual([(x["tipo"], x["grupos"], x["pat"]) for x in e["efectos"]], [("pasos", [-1, -2], "piso"), ("pasos", [-5], "")])
+        self.espera(lambda: "Fixture 1 + 2 At 100" in self.ma.recibido and "Fixture 5 At 100" in self.ma.recibido)
+        e = self.api("patron", {"filas": []})["escena"]
+        self.assertEqual((e["efectos"], len(e["base"])), ([], 2))     # el color se queda
+        with self.assertRaises(urllib.error.HTTPError) as c:
+            self.api("patron", {"filas": [dict(piso, pasos=[0] * 16)]})
+        c.exception.close()
+
+    def test_link(self):
+        """Un programa Link de mentira: anuncia su tempo y responde las medidas de reloj."""
+        x = luces.Enlace(); x.activo = True
+        nodo, t = b"NODO1234", luces.Enlace.micros()
+        campo = lambda k, b: k + struct.pack(">I", len(b)) + b
+        anuncio = b"_asdp_v\x01\x01\x05\x00\x00" + nodo + campo(b"tmln", struct.pack(">qqq", 500000, 8000000, 777)) + campo(b"sess", nodo) + campo(b"mep4", socket.inet_aton("127.0.0.1") + struct.pack(">H", 5000))
+        for malo in (b"", b"x" * 30, anuncio[:40], anuncio[:-3]):
+            x._anuncio(malo)
+        self.assertEqual(x.pares, {})
+        x._anuncio(anuncio); x.sesion = nodo
+        self.assertIsNone(x.tiempo())
+        for _ in range(12):
+            h = luces.Enlace.micros()
+            x._respuesta(b"_link_v\x01\x02" + campo(b"sess", nodo) + campo(b"__gt", struct.pack(">q", h - t + 777)) + campo(b"__ht", struct.pack(">q", h)))
+        bpm, p = x.tiempo()
+        self.assertEqual(bpm, 120)
+        self.assertAlmostEqual(p, 8 + (luces.Enlace.micros() - t) / 5e5, delta=0.01)
+        x._anuncio(b"_asdp_v\x01\x03\x00\x00\x00" + nodo)
+        self.assertIsNone(x.tiempo())
 
     def test_arreglar(self):
         self.abrir(); self.conectar()
