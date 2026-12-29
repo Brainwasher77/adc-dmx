@@ -155,17 +155,61 @@ class Pruebas(unittest.TestCase):
         ef = {"tipo": "recorrido", "grupos": [1, 2], "tiempos": 1, "min": 0, "max": 100, "colores": []}
         self.assertEqual(luces.ciclo(ef, 120, 2.0), 0.5)
         self.assertEqual(luces.ciclo(ef, 120, 0.25), 4.0)
-        self.assertGreaterEqual(luces.ciclo(dict(ef, tiempos=0.5), 200, 4.0) * 60 / 200, 0.15)   # tope al acelerar
-        g = dict(ef, tipo="golpe")
-        self.assertGreaterEqual(luces.ciclo(g, 240, 4.0) * 60 / 240, 0.34)                      # golpe: máx 3 por segundo
+        self.assertEqual(luces.ciclo(dict(ef, tiempos=0.5), 200, 16.0), 0.5 / 16)                # sin tope
+        luces.OPC["limitar"] = True
+        try:
+            self.assertGreaterEqual(luces.ciclo(dict(ef, tiempos=0.5), 200, 4.0) * 60 / 200, 0.15)
+            self.assertGreaterEqual(luces.ciclo(dict(ef, tipo="golpe"), 240, 4.0) * 60 / 240, 0.34)
+        finally:
+            luces.OPC["limitar"] = False
         self.abrir(); self.conectar()
         self.assertEqual(self.api("vel", {"paso": 1})["escena"]["vel"], 2.0)
-        self.assertEqual(self.api("vel", {"paso": 5})["escena"]["vel"], 4.0)
+        self.assertEqual(self.api("vel", {"paso": 9})["escena"]["vel"], 16.0)
         self.assertEqual(self.api("vel", {"vel": 0.5})["escena"]["vel"], 0.5)
         self.assertEqual(self.api("vel", {"paso": -9})["escena"]["vel"], 0.25)
         with self.assertRaises(urllib.error.HTTPError):
             self.api("vel", {"vel": 3})
         self.api("vel", {"vel": 1})
+
+    def test_cabezas_en_abanico(self):
+        self.abrir(); self.conectar()
+        self.api("bpm", {"bpm": 240})
+        self.api("efecto", {"tipo": "tijeras", "bloques": [[-201, -202], [-203]], "tiempos": 1, "amp": 60, "tilt": 40})
+        self.espera(lambda: 'Attribute "Pan" At -60 Thru 60' in self.ma.recibido and 'Attribute "Pan" At 60 Thru -60' in self.ma.recibido)
+        r = self.ma.recibido
+        i = r.index("Fixture 201 + 202")
+        self.assertEqual(r[i - 1], "ClearSelection")
+        self.assertIn('Attribute "Tilt" At 40', r)
+        self.assertIn("Fixture 203", r)
+        self.api("config", {"cabezas": {"zoom": "ZOOM", "zc": 3, "za": 45}})
+        self.ma.recibido.clear()
+        self.api("efecto", {"tipo": "zoomritmo", "grupos": [-201, -202], "tiempos": 1})
+        self.espera(lambda: {'Attribute "ZOOM" At 3', 'Attribute "ZOOM" At 45'} <= set(self.ma.recibido))
+        self.api("poner", {"grupos": [-204], "attr": "pan", "val": -30})
+        self.espera(lambda: 'Attribute "Pan" At -30' in self.ma.recibido)
+
+    def test_drop_con_cuenta(self):
+        self.abrir(); self.conectar()
+        self.api("bpm", {"bpm": 240})
+        self.api("poner", {"grupos": [5], "attr": "dim", "val": 30})
+        r = self.api("momento", {"accion": "drop", "tiempos": 4, "luces": [5, 6], "cab": [[-201, -202]],
+                                 "ejec": ["1.104"], "golpe": 2, "color": 3, "prisma": True})["escena"]["mom"]
+        self.assertEqual(r["tipo"], "drop")
+        self.assertGreater(r["faltan"], 3.9)
+        self.espera(lambda: "Go Executor 1.104" in self.ma.recibido, 6)
+        rec = self.ma.recibido
+        i = rec.index("Go Executor 1.104")
+        antes = rec[:i]
+        self.assertIn("Group 5 + 6 At 0", antes)             # destellos y corte antes del drop
+        self.assertTrue(any(x.startswith('Attribute "Zoom" At') for x in antes))
+        self.espera(lambda: "Off Executor 1.104" in self.ma.recibido, 4)
+        rec = self.ma.recibido
+        self.assertIn("Group 5 + 6 At 100", rec)
+        self.assertIn("Group 5 + 6 At Preset 4.3", rec)
+        self.assertIn('Attribute "Prisma1" At 50', rec)
+        j = rec.index("Off Executor 1.104")
+        self.espera(lambda: "Group 5 At 30" in self.ma.recibido[j:])  # vuelve a como estaba
+        self.assertIsNone(self.api("vel", {"paso": 0})["escena"]["mom"])
 
     def test_tomar_control(self):
         self.abrir(); self.conectar()
@@ -180,6 +224,7 @@ class Pruebas(unittest.TestCase):
 
     def test_golpe_no_pasa_de_3_por_segundo_y_no_satura(self):
         self.abrir(); self.conectar()
+        self.api("config", {"limitar": True})
         self.api("bpm", {"bpm": 240})
         self.api("efecto", {"tipo": "golpe", "grupos": [1], "tiempos": 0.25, "min": 0, "max": 100})
         time.sleep(3)
@@ -293,8 +338,13 @@ class Pruebas(unittest.TestCase):
         v = lambda e, paso, bpm=120: luces.valores(e, paso / 4.0, bpm)
         self.assertEqual([v(piso, i) for i in range(5)], [[100, 100], [0, 0], [0, 0], [0, 0], [100, 100]])
         rapido = dict(piso, pasos=[1, 0] * 8)        # 8 golpes por compás a 128: se turnan para no destellar
-        self.assertEqual([v(rapido, i, 128) for i in (0, 2, 4)], [[100, 0], [0, 100], [100, 0]])
-        self.assertEqual([sum(v(dict(rapido, grupos=[-1]), i, 128)) for i in (0, 2, 4, 6)], [100, 0, 100, 0])
+        self.assertEqual([v(rapido, i, 128) for i in (0, 2, 4)], [[100, 100]] * 3)      # sin tope: todas golpean
+        luces.OPC["limitar"] = True
+        try:
+            self.assertEqual([v(rapido, i, 128) for i in (0, 2, 4)], [[100, 0], [0, 100], [100, 0]])
+            self.assertEqual([sum(v(dict(rapido, grupos=[-1]), i, 128)) for i in (0, 2, 4, 6)], [100, 0, 100, 0])
+        finally:
+            luces.OPC["limitar"] = False
         self.assertEqual(v(dict(piso, pasos=[1] * 16), 37), [100, 100])
         self.abrir(); self.conectar()
         self.api("poner", {"grupos": [-1, -2], "attr": "p4", "val": 3})
