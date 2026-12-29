@@ -151,6 +151,33 @@ class Pruebas(unittest.TestCase):
         time.sleep(0.3)
         self.assertEqual(self.ma.recibido, ["ClearAll"])
 
+    def test_velocidad_de_efectos(self):
+        ef = {"tipo": "recorrido", "grupos": [1, 2], "tiempos": 1, "min": 0, "max": 100, "colores": []}
+        self.assertEqual(luces.ciclo(ef, 120, 2.0), 0.5)
+        self.assertEqual(luces.ciclo(ef, 120, 0.25), 4.0)
+        self.assertGreaterEqual(luces.ciclo(dict(ef, tiempos=0.5), 200, 4.0) * 60 / 200, 0.15)   # tope al acelerar
+        g = dict(ef, tipo="golpe")
+        self.assertGreaterEqual(luces.ciclo(g, 240, 4.0) * 60 / 240, 0.34)                      # golpe: máx 3 por segundo
+        self.abrir(); self.conectar()
+        self.assertEqual(self.api("vel", {"paso": 1})["escena"]["vel"], 2.0)
+        self.assertEqual(self.api("vel", {"paso": 5})["escena"]["vel"], 4.0)
+        self.assertEqual(self.api("vel", {"vel": 0.5})["escena"]["vel"], 0.5)
+        self.assertEqual(self.api("vel", {"paso": -9})["escena"]["vel"], 0.25)
+        with self.assertRaises(urllib.error.HTTPError):
+            self.api("vel", {"vel": 3})
+        self.api("vel", {"vel": 1})
+
+    def test_tomar_control(self):
+        self.abrir(); self.conectar()
+        self.api("poner", {"grupos": [5], "attr": "dim", "val": 60})
+        self.espera(lambda: "Group 5 At 60" in self.ma.recibido)
+        self.ma.recibido.clear()
+        self.api("tomar", {})
+        self.espera(lambda: "Group 5 At 60" in self.ma.recibido)
+        r = self.ma.recibido
+        self.assertEqual(r[:4], luces.OFF_CONSOLA)
+        self.assertLess(r.index("ClearAll"), r.index("Group 5 At 60"))
+
     def test_golpe_no_pasa_de_3_por_segundo_y_no_satura(self):
         self.abrir(); self.conectar()
         self.api("bpm", {"bpm": 240})

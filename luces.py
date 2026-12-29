@@ -31,7 +31,7 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "6.2.0"
+VERSION = "6.3.0"
 REPO = "Brainwasher77/adc-dmx"
 PUERTO_WEB = int(os.environ.get("LUCES_PUERTO", "8765"))
 PUERTO_MA = 30000
@@ -611,9 +611,19 @@ EF_PASOS = ("pasos",)     # patrón de 16 pasos por compás
 EF_MOV = ("mov", "movcruz")     # cambian entre posiciones guardadas en el show
 
 
-def ciclo(ef, bpm):
-    """Tiempos por vuelta. Los que prenden y apagan todo junto nunca pasan de 3 por segundo."""
-    b = ef["tiempos"]
+VELOCIDADES = (0.25, 0.5, 1.0, 2.0, 4.0)
+OFF_CONSOLA = ["Off Page Thru", "Off Sequence Thru", "Off Effect Thru", "Off Timecode Thru"]
+
+
+def ciclo(ef, bpm, vel=1.0):
+    """Tiempos por vuelta. Los que prenden y apagan todo junto nunca pasan de 3 por segundo.
+
+    vel acelera o frena todos los efectos. Al acelerar, ningún paso baja de 0,15 s
+    (salvo que el efecto ya fuera así de rápido)."""
+    b = ef["tiempos"] / vel
+    if vel > 1:
+        while b < ef["tiempos"] and b * 60.0 / bpm < 0.15:
+            b *= 2
     if ef["tipo"] in ("golpe", "respirar"):
         while b * 60.0 / bpm < 0.34:
             b *= 2
@@ -634,10 +644,10 @@ def reparto(ef, bpm):
     return t
 
 
-def valores(ef, pos, bpm):
+def valores(ef, pos, bpm, vel=1.0):
     """Valor de cada grupo en este instante. La interfaz usa las mismas fórmulas."""
     n, t = len(ef["grupos"]), ef["tipo"]
-    f = pos / ciclo(ef, bpm)
+    f = pos / ciclo(ef, bpm, vel)
     paso = int(math.floor(f))
     if t in EF_COLOR + EF_MOV:
         c = ef["colores"]
@@ -685,6 +695,7 @@ class Escena:
         self.lock = threading.RLock()
         self.n = 0
         self.bpm, self.pos0, self.t0 = 120.0, 0.0, time.monotonic()
+        self.vel = 1.0
         self.limite = 50
         self.vista = None
         self.olvidar()
@@ -708,7 +719,7 @@ class Escena:
         with self.lock:
             return {"base": [[g, a, v] for (g, a), v in sorted(self.base.items())],
                     "efectos": [dict(e) for e in self.efectos],
-                    "bpm": self.bpm, "pos": self.pos(), "look": self.look,
+                    "bpm": self.bpm, "vel": self.vel, "pos": self.pos(), "look": self.look,
                     "cambiando": bool(self.cambio), "prueba": self.prueba[0] if self.prueba else 0, "atras": self._atras(),
                     "auto": self.auto and {"momento": self.auto["momento"], "compases": self.auto["compases"],
                                            "faltan": max(0, self.auto["sigue"] - self.pos()) / 4.0}}
@@ -758,7 +769,7 @@ class Escena:
         for e in self.efectos:
             a, n = self.atributo(e), len(e["grupos"])
             q = 1 if n <= 4 else 5 if n <= 8 else 10     # muchas luces: escalones más grandes, menos comandos
-            for g, v in zip(e["grupos"], valores(e, p, self.bpm)):
+            for g, v in zip(e["grupos"], valores(e, p, self.bpm, self.vel)):
                 if self.prueba and g == self.prueba[0]:
                     continue
                 sal[(g, a)] = v if a != "dim" or q == 1 else min(100, int(round(v / float(q))) * q)
@@ -918,6 +929,26 @@ class Escena:
             self.look = ""
             if antes - {g for e in nuevos for g in e["grupos"]}:
                 self._rehacer()
+
+    def velocidad(self, vel=None, paso=0):
+        """Más rápido o más lento para todos los efectos. Los patrones siguen el compás."""
+        with self.lock:
+            i = VELOCIDADES.index(self.vel)
+            if vel is not None:
+                v = float(vel)
+                if v not in VELOCIDADES:
+                    raise ValueError("velocidad no válida")
+                i = VELOCIDADES.index(v)
+            i = max(0, min(len(VELOCIDADES) - 1, i + int(paso)))
+            self.vel = VELOCIDADES[i]
+
+    def tomar(self):
+        """Apaga lo que corre en la consola (ejecutores, secuencias, efectos, timecode) y deja solo lo de la app."""
+        with self.lock:
+            self.ma.comprobar()
+            self._cerrar_cambio()
+            self.ma.enviar_lote(OFF_CONSOLA)
+            self._rehacer()
 
     def sincroniza(self, bpm, tiempo):
         """Pega el pulso de la app a un reloj de afuera, sin perder en qué tiempo del compás va."""
@@ -1672,13 +1703,17 @@ class Web(BaseHTTPRequestHandler):
                 else:
                     ma.enviar(cmd)
                 return self._resp(200, {"ok": True})
-            if self.path in ("/api/poner", "/api/probar", "/api/soltar", "/api/efecto", "/api/parar", "/api/look", "/api/bpm", "/api/auto", "/api/deshacer", "/api/patron", "/api/uno"):
+            if self.path in ("/api/poner", "/api/probar", "/api/soltar", "/api/efecto", "/api/parar", "/api/look", "/api/bpm", "/api/auto", "/api/deshacer", "/api/patron", "/api/uno", "/api/vel", "/api/tomar"):
                 if self.path == "/api/poner":
                     escena.poner(d.get("grupos"), d.get("attr"), d.get("val"), bool(d.get("junto")))
                 elif self.path == "/api/probar":
                     escena.probar(d.get("n"), d.get("color"))
                 elif self.path == "/api/uno":
                     enlace.uno()
+                elif self.path == "/api/vel":
+                    escena.velocidad(d.get("vel"), d.get("paso") or 0)
+                elif self.path == "/api/tomar":
+                    escena.tomar()
                 elif self.path == "/api/patron":
                     escena.patron(d.get("filas"))
                 elif self.path == "/api/deshacer":
@@ -1793,7 +1828,7 @@ class Web(BaseHTTPRequestHandler):
 class WebRemota(Web):
     """Lo mismo, para iPad y celular: solo operar. Nada de conexión, ajustes ni comandos libres."""
     remota = True
-    PERMITIDO = {"/api/" + x for x in ("leer", "poner", "soltar", "efecto", "parar", "look", "bpm", "auto", "boton", "cmd", "deshacer", "patron", "uno")}
+    PERMITIDO = {"/api/" + x for x in ("leer", "poner", "soltar", "efecto", "parar", "look", "bpm", "auto", "boton", "cmd", "deshacer", "patron", "uno", "vel", "tomar")}
     SEGURO = re.compile(r'SpecialMaster "grandmaster"\."grand" At \d{1,3}|Executor \d+\.\d+ At \d{1,3}|(Go|Off) Executor \d+\.\d+|Go Macro \d+')
 
     def _pase_ok(self):
@@ -1922,7 +1957,7 @@ footer .fila{flex-wrap:nowrap}footer label{color:var(--s);white-space:nowrap}
 #luzb{width:12px;height:12px;border-radius:50%;background:var(--v);opacity:.15;flex:none}
 #bpm{width:68px;font:600 16px var(--mono);text-align:center;padding:6px}
 #gmc{flex:1}
-#soltar2{white-space:nowrap}#soltar2.hay,#soltar2.hay:hover:not(:disabled){background:var(--v);color:#15200b;font-weight:600}
+#soltar2,#tomar{white-space:nowrap}#velc{gap:4px;align-items:center;flex-wrap:nowrap}#velc button{min-width:40px;padding:6px;font:600 18px var(--mono)}#vel{font:600 14px var(--mono);min-width:64px;text-align:center}#soltar2.hay,#soltar2.hay:hover:not(:disabled){background:var(--v);color:#15200b;font-weight:600}
 #negro{background:#3d2322;border-color:var(--r);position:relative;overflow:hidden;min-width:172px;min-height:44px;touch-action:none;user-select:none;-webkit-user-select:none}
 #negro i{position:absolute;inset:0;background:var(--r);transform:scaleX(0);transform-origin:left}
 #negro.carga i{transform:scaleX(1);transition:transform .6s linear}#negro span{position:relative}
@@ -1973,7 +2008,7 @@ textarea{width:100%;min-height:170px;background:var(--f);color:var(--t);border:1
 .pin{font:700 30px var(--mono);letter-spacing:.14em;color:var(--v)}
 #entra{position:fixed;inset:0;background:var(--f);z-index:20;display:none;place-items:center}#entra.ver{display:grid}#entra form{display:grid;gap:14px;width:min(320px,86vw);text-align:center}#entra input{font:600 28px var(--mono);text-align:center;letter-spacing:.2em}
 .rem .solo{display:none!important}
-@media(max-width:640px){body{grid-template:auto minmax(0,1fr) auto/1fr}aside{flex-direction:row;align-items:center;border-right:0;border-bottom:1px solid var(--l);padding:6px 10px}nav{display:flex}nav button span{display:inline!important}#est{margin:0 0 0 auto;padding:4px}main{padding:14px}footer{flex-wrap:wrap}#gmc{order:-1;flex-basis:100%}footer>.fila:first-child{flex-basis:100%}#tap{flex:1}#soltar2,#negro{flex:1;min-width:0;min-height:48px;padding:6px}#bpm{width:58px}#aviso{bottom:150px;width:90vw;max-width:none}.caja{padding:12px}}
+@media(max-width:640px){body{grid-template:auto minmax(0,1fr) auto/minmax(0,1fr)}aside{flex-direction:row;align-items:center;border-right:0;border-bottom:1px solid var(--l);padding:6px 10px;overflow-x:auto;min-width:0;scrollbar-width:none}nav{display:flex}nav button span{display:inline!important}#est{margin:0 0 0 auto;padding:4px}main{padding:14px}footer{flex-wrap:wrap}#gmc{order:-1;flex-basis:100%}footer>.fila:first-child{flex-basis:100%}#tap{flex:1}#soltar2,#negro,#tomar{flex:1;min-width:0;min-height:48px;padding:6px}footer>.fila:first-child{flex-wrap:wrap;gap:8px}footer>*{min-width:0}#oir{flex:1}#velc{flex:1 1 100%;justify-content:space-between}#vel{flex:1}#tomar,#soltar2,#negro{font-size:13px}#bpm{width:58px}#aviso{bottom:150px;width:90vw;max-width:none}.caja{padding:12px}}
 .show{display:grid;grid-template-columns:minmax(0,1fr) 370px;gap:20px;align-items:start}.sh2{position:sticky;top:0}.ahora{display:flex;gap:14px;align-items:center;flex-wrap:wrap;background:linear-gradient(110deg,#2b2133,var(--p) 60%);border:1px solid var(--m2);border-radius:18px;padding:16px 18px;margin-bottom:24px}
 .ahora>.q{flex:1;min-width:190px}.ahora small{display:block;color:var(--s);font-size:12.5px}.ahora .nom{font-size:23px;font-weight:700;line-height:1.2;margin:2px 0 8px;overflow-wrap:anywhere}.ahora .tira{max-width:240px}
 .ahora .sig{min-height:62px;min-width:190px;background:var(--m);color:#1d1126;border-radius:14px;font-weight:700;font-size:16px;text-align:left;padding:9px 16px;line-height:1.25}.ahora .sig:hover:not(:disabled){background:#d09bf2}.ahora .sig small{color:#3d2751}.ahora .ant{min-height:62px;width:50px;padding:0;border-radius:14px;font-size:20px}.ahora .dos{display:grid;gap:6px}.ahora .dos button{min-height:28px;padding:3px 12px;font-size:13px}
@@ -2054,9 +2089,9 @@ input[type=range]{accent-color:var(--m)}
  <div id="edfav"></div><div class="fila"><button id="masfav">Agregar botón</button><button id="gfav" class="pri">Guardar botones</button></div></div>
 </section></main>
 <div id="aviso" role="alert"></div>
-<footer><div class="fila"><span id="luzb"></span><input id="bpm" type="number" min="30" max="240" value="120" aria-label="Tempo en BPM"><label class="bl" for="bpm">BPM</label><button id="tap" title="Tecla T">Marcar tempo</button><button id="oir" class="solo" aria-pressed="false" title="Sigue el tempo con el micrófono. No graba nada">Oír música</button></div>
+<footer><div class="fila"><span id="luzb"></span><input id="bpm" type="number" min="30" max="240" value="120" aria-label="Tempo en BPM"><label class="bl" for="bpm">BPM</label><button id="tap" title="Tecla T">Marcar tempo</button><button id="oir" class="solo" aria-pressed="false" title="Sigue el tempo con el micrófono. No graba nada">Oír música</button><div id="velc" class="fila" role="group" aria-label="Velocidad de los efectos"><button id="vmenos" class="libre" title="Efectos más lentos (tecla ,)" aria-label="Más lento">−</button><span id="vel" title="Velocidad de los efectos">Vel. 1×</span><button id="vmas" class="libre" title="Efectos más rápidos (tecla .)" aria-label="Más rápido">+</button></div></div>
 <div id="gmc" class="fila"><label id="gml">Grand Master</label><div id="gm" class="fad h cerrado"></div><button id="seguro" aria-pressed="false" title="Seguro del Grand Master"></button></div>
-<button id="soltar2" title="Quita todo lo que puso la app y vuelve al show">Soltar todo</button><button id="negro"><i></i><span>Mantén para apagón</span></button></footer>
+<button id="tomar" title="Apaga lo que corre en la consola y deja mandar solo a la app">Tomar control</button><button id="soltar2" title="Quita todo lo que puso la app y vuelve al show">Soltar todo</button><button id="negro"><i></i><span>Mantén para apagón</span></button></footer>
 <script>
 let TOKEN="__TOKEN__";const REM=__REMOTA__,$=q=>document.querySelector(q),$$=q=>[...document.querySelectorAll(q)];
 const ZONAS=[["Todo",/\btodo|\ball\b/i],["Infierno",/infierno/i],["Purgatorio",/purga|royal|absolut/i],["Cielo",/cielo|ni[nñ]os/i],["Paraíso",/para[ií]so/i],["Inframundo",/inframundo/i],["Tierra",/tierra/i],["Cabina DJ",/cabina|\bdj\b/i],["Escaleras",/escalera/i],["Humo y láser",/humo|l[aá]ser|haze|smoke/i]];
@@ -2105,7 +2140,7 @@ const fondo=c=>c.length>1?`linear-gradient(90deg,${c[0]} 50%,${c[1]} 50%)`:c[0];
 const preset=(t,n)=>C.presets.find(p=>p.tipo===t&&p.n===n),cssP=n=>{const p=preset("4",n);return p&&colorDe(p.nombre)[0]||"#8a8590"},nomG=n=>n<0?(LAMP[-n]?(LAMP[-n].nombre||LAMP[-n].tipo+" "+-n)+" · "+LAMP[-n].zona:"Luz "+-n):(C.grupos.find(g=>g.n===n)||{nombre:"Grupo "+n}).nombre;
 const sinNombre=p=>/^(position|gobo|color|beam)\s+\d+\.\d+$/i.test(p.nombre);
 /* mismas fórmulas que el motor */
-function ciclo(e,b){let t=e.tiempos;if(e.tipo==="golpe"||e.tipo==="respirar")while(t*60/b<.34)t*=2;return t}
+function ciclo(e,b,v=(S&&S.vel)||1){let t=e.tiempos/v;if(v>1)while(t<e.tiempos&&t*60/b<.15)t*=2;if(e.tipo==="golpe"||e.tipo==="respirar")while(t*60/b<.34)t*=2;return t}
 const golpes=p=>{const g=p.map((x,i)=>x&&!p[(i+15)%16]?i:-1).filter(i=>i>=0);return g.length?g:p.some(Boolean)?[0]:[]};
 function reparto(e,n,b){const g=golpes(e.pasos).length;let t={juntas:1,alterna:2,una:n}[e.modo]||1;while(g>1&&g/t>720/b)t++;return t}
 function valores(e,n,pos,bpm){if(e.tipo==="pasos"){const g=golpes(e.pasos),q=Math.floor(pos*4+1e-6),i=((q%16)+16)%16,v=Math.floor(q/16);if(!e.pasos[i])return Array(n).fill(e.min);const t=reparto(e,n,bpm),j=(((v*g.length+g.filter(x=>x<=i).length-1)%t)+t)%t;return[...Array(n).keys()].map(x=>x%t===j?e.max:e.min)}const f=pos/ciclo(e,bpm),p=Math.floor(f),t=e.tipo,mod=(a,b)=>((a%b)+b)%b,A=[...Array(n).keys()];
@@ -2115,7 +2150,7 @@ function valores(e,n,pos,bpm){if(e.tipo==="pasos"){const g=golpes(e.pasos),q=Mat
  return k.map(x=>e.min+(e.max-e.min)*x)}
 /* escena que llega del motor */
 let firma="",tS=performance.now();const pos=()=>S.pos+(performance.now()-tS)/60000*S.bpm;
-function escena(x){S=x;tS=performance.now();if(probada!=null&&x.prueba!==probada&&tS-probT>2500){probada=null;pHerr()}const f=JSON.stringify([x.base,x.efectos,x.look,!!x.auto]);if(document.activeElement!==$("#bpm"))$("#bpm").value=Math.round(x.bpm);if(f!==firma){firma=f;pAire();pPanel();pLooks();pRitmo();sincDim();estados()}else $("#batras").disabled=!x.atras||E.estado!=="conectado"}
+function escena(x){S=x;tS=performance.now();if(probada!=null&&x.prueba!==probada&&tS-probT>2500){probada=null;pHerr()}const f=JSON.stringify([x.base,x.efectos,x.look,!!x.auto]);if(document.activeElement!==$("#bpm"))$("#bpm").value=Math.round(x.bpm);$("#vel").textContent=VTXT(x.vel||1);$("#vmas").disabled=(x.vel||1)>=4;$("#vmenos").disabled=(x.vel||1)<=.25;if(f!==firma){firma=f;pAire();pPanel();pLooks();pRitmo();sincDim();estados()}else $("#batras").disabled=!x.atras||E.estado!=="conectado"}
 const suyo=(g,a)=>{const b=S.base.find(x=>x[0]===g&&x[1]===a);return b&&b[2]};
 function sincDim(){if(cola.dim&&cola.dim.b)return;const v=[...sel].map(g=>suyo(g,"dim"));dim.pinta(v.length&&v.every(x=>x===v[0])&&v[0]!=null?v[0]:null)}
 /* lugar: "Piso / Zona: tipo 1-4, 7=Nombre; otro 10" */
@@ -2253,6 +2288,10 @@ function pAire(){const A=$("#aire"),por={};S.base.forEach(([g,a,v])=>(por[g]=por
  Object.values(J).forEach(({gs,vs})=>it.push(el("div",{class:"it"},el("b",{},nombres(gs)),el("small",{},vs.map(([a,v])=>a==="dim"?v+" %":a==="ef"?(C.efectos.find(f=>f.n===v)||{nombre:"Efecto "+v}).nombre:(preset(a[1],v)||{nombre:TP[a]+" "+v}).nombre).join(", ")),el("button",{class:"chi lim","aria-label":"Soltar "+nombres(gs),onclick:()=>orden("soltar",{grupos:gs})},"Soltar"))));
  A.replaceChildren(...(it.length?it:[el("p",{class:"nota",style:"margin:0"},"Nada por ahora. Manda el show de la consola.")]));$("#soltar2").classList.toggle("hay",!!it.length);$("#fl").style.display=it.length?"":"none";$("#soltar2").textContent=S.auto?"Parar y soltar":"Soltar todo"}
 $("#soltar2").onclick=()=>orden("soltar",{});
+const VTXT=v=>"Vel. "+({0.25:"¼",0.5:"½"}[v]||v)+"×";
+function tomar(){if(!confirm("Tomar control\n\nApaga todo lo que está corriendo en la consola: ejecutores de todas las páginas, secuencias, efectos y timecode (también humo, láser o visuales si salen de ahí). Queda solo lo que manda la app.\n\nSi la app no tiene nada al aire, las luces quedan apagadas.\n\n¿Seguir?"))return;orden("tomar",{}).then(ok=>ok&&aviso("Listo: ahora manda la app. Si alguna luz no obedece, pulsa Clear 3 veces en el grandMA2.",true))}
+$("#tomar").onclick=tomar;$("#vmas").onclick=()=>orden("vel",{paso:1});$("#vmenos").onclick=()=>orden("vel",{paso:-1});
+document.addEventListener("keydown",e=>{if(e.target.closest&&e.target.closest("input,textarea,select")||e.metaKey||e.ctrlKey)return;if(e.key===".")orden("vel",{paso:1});if(e.key===",")orden("vel",{paso:-1})});
 /* looks */
 const MOM=["Cena","Previa","Fiesta","Show en vivo","Cumpleaños","Cierre"];$("#ml").append(el("option",{value:""},"Sin momento"),...MOM.map(m=>el("option",{},m)));
 let mom="";const PREF={suave:"2",comp:"8",orden:"lr",pSuave:"suave",pFuerte:"house"};try{Object.assign(PREF,JSON.parse(localStorage.adcpref||"{}"))}catch(e){}const pref=(k,v)=>{PREF[k]=v;try{localStorage.adcpref=JSON.stringify(PREF)}catch(e){}};
@@ -2437,7 +2476,7 @@ function qr(t){const N=29,d=[...new TextEncoder().encode(t)];if(d.length>42)retu
 let firmaR="";function pRemoto(r){const f=JSON.stringify(r);if(REM||!r||f===firmaR)return;firmaR=f;$("#rem0").replaceChildren(...(r.activo&&/127\.0\.0\.1/.test(r.url)?[el("p",{class:"nota"},"Este Mac no está en ninguna red. Conéctalo al WiFi o al cable del trabajo.")]:r.activo?[el("p",{style:"margin:0 0 10px"},"Escanea con la cámara y entras directo. El otro equipo debe estar en la misma red que este Mac."),qr(r.url+"/#"+r.pin)||"",el("p",{style:"margin:12px 0 6px"},"O abre ",el("code",{},r.url)," y escribe el PIN:"),el("div",{class:"pin"},r.pin),el("p",{class:"nota"},"Quien vea el código puede manejar las luces: no lo dejes a la vista. La conexión no va cifrada: úsala solo en la red del trabajo, nunca en la de invitados.")]:[]),el("button",{onclick:async()=>{try{pRemoto((await api("remoto",{activo:!r.activo})).remoto)}catch(e){aviso(e.message)}}},r.activo?"Apagar acceso":"Permitir acceso"))}
 /* MIDI: lo alimenta la ventana de la app */
 let mdev=null,apr=null;window.midiListo=d=>{mdev=d;pMidi()};
-const DEST=()=>[["sig","Siguiente look"],["ant","Look anterior"],["atras","Deshacer"],["planb","Luz segura"],["tap","Marcar tempo"],["uno","El 1 es ahora"],["patpara","Parar patrón"],...pats().map(p=>["pat:"+p.id,"Patrón "+p.nombre]),["soltar","Soltar todo"],["auto","Parar automático"],...LUG.filter(z=>idsZ(z,t=>!NOLUZ.test(t)).length).map(z=>["zona:"+z.nombre,"Intensidad de "+z.nombre+" (fader)"]),...C.looks.map(l=>["look:"+l.id,"Look "+l.nombre]),...C.favoritos.map(f=>["fav:"+f.nombre,"Botón "+f.nombre])];
+const DEST=()=>[["sig","Siguiente look"],["ant","Look anterior"],["atras","Deshacer"],["planb","Luz segura"],["tap","Marcar tempo"],["uno","El 1 es ahora"],["patpara","Parar patrón"],...pats().map(p=>["pat:"+p.id,"Patrón "+p.nombre]),["soltar","Soltar todo"],["tomar","Tomar control (sin preguntar)"],["vmas","Efectos más rápidos"],["vmenos","Efectos más lentos"],["auto","Parar automático"],...LUG.filter(z=>idsZ(z,t=>!NOLUZ.test(t)).length).map(z=>["zona:"+z.nombre,"Intensidad de "+z.nombre+" (fader)"]),...C.looks.map(l=>["look:"+l.id,"Look "+l.nombre]),...C.favoritos.map(f=>["fav:"+f.nombre,"Botón "+f.nombre])];
 function pMidi(){const m=$("#midimsg"),q=$("#mdest"),v=q.value;m.textContent=mdev===null?"Esta función necesita la ventana nueva de la app: repite una vez el comando de instalación.":mdev.length?"Conectado: "+mdev.join(", ")+". Elige qué controlar, pulsa Asignar y mueve un control.":"No veo ningún controlador. Conéctalo por USB y ponlo en modo MIDI.";$("#midiadd").style.display=mdev&&mdev.length?"":"none";
  q.replaceChildren(...DEST().map(([k,n])=>el("option",{value:k},n)));if(v)q.value=v;$("#mapr").textContent=apr?"Mueve el control…":"Asignar control";const N=Object.fromEntries(DEST());
  $("#mlista").replaceChildren(...Object.entries(C.midi||{}).map(([k,d])=>el("div",{class:"it"},el("b",{},N[d]||"Ya no existe"),el("small",{},"Control "+k),el("button",{class:"chi lim",onclick:()=>{const x={...C.midi};delete x[k];guardaM(x)}},"Quitar"))))}
@@ -2446,7 +2485,7 @@ $("#mapr").onclick=()=>{apr=apr?null:$("#mdest").value;pMidi()};
 window.midi=(s,n,v)=>{const suelto=(s&240)===128||(s&240)===144&&!v,k=((s&240)===128?s+16:s)+":"+n;if(apr){if(suelto)return;const d=apr;apr=null;return guardaM({...C.midi,[k]:d})}const d=(C.midi||{})[k];if(!d||E.estado!=="conectado")return;const x=d.slice(d.indexOf(":")+1);
  if(d.startsWith("zona:")){const z=LUG.find(z=>z.nombre===x);if(z)suave("z"+x,"poner",{grupos:idsZ(z,t=>!NOLUZ.test(t)),attr:"dim",val:Math.round(v/127*100)});return}
  if(d.startsWith("fav:")){const f=C.favoritos.find(f=>f.nombre===x);if(!f)return;if(/l[aá]ser/i.test(f.nombre))return suelto||aviso("El láser solo se prende con el mouse.",true);if(f.modo==="hold")return suelto?suelta():aprieta(document.createElement("i"),f.ejec);if(suelto||!v)return;return f.modo==="onoff"?manda("Go Executor "+f.ejec):f.confirmar||PELIGRO.test(f.cmd)?aviso("Ese botón pide confirmar: lánzalo con el mouse.",true):manda(f.cmd)}
- if(suelto||!v)return;if(d==="tap")return tap();if(d==="sig")return paso(1,true);if(d==="uno")return orden("uno",{});if(d==="patpara")return paraPat();if(d.startsWith("pat:")){const p=pats().find(p=>"pat:"+p.id===d);return p&&(patVa()===p.id?paraPat():lanzaPat(p))}if(d==="ant")return paso(-1,true);if(d==="planb")return planB();if(d==="atras")return S.atras&&S.atras.some(esLaser)?aviso("Eso tiene láser: deshazlo con el mouse.",true):orden("deshacer");if(d==="soltar")return orden("soltar",{});if(d==="auto")return orden("auto",{});const l=C.looks.find(l=>l.id===x);if(l)lookLaser(l)?aviso("Ese look tiene láser: lánzalo con el mouse.",true):S.look===l.id?orden("soltar",{}):orden("look",{...l,suave:+PREF.suave})};
+ if(suelto||!v)return;if(d==="tap")return tap();if(d==="sig")return paso(1,true);if(d==="uno")return orden("uno",{});if(d==="patpara")return paraPat();if(d.startsWith("pat:")){const p=pats().find(p=>"pat:"+p.id===d);return p&&(patVa()===p.id?paraPat():lanzaPat(p))}if(d==="ant")return paso(-1,true);if(d==="planb")return planB();if(d==="atras")return S.atras&&S.atras.some(esLaser)?aviso("Eso tiene láser: deshazlo con el mouse.",true):orden("deshacer");if(d==="soltar")return orden("soltar",{});if(d==="tomar")return orden("tomar",{});if(d==="vmas")return orden("vel",{paso:1});if(d==="vmenos")return orden("vel",{paso:-1});if(d==="auto")return orden("auto",{});const l=C.looks.find(l=>l.id===x);if(l)lookLaser(l)?aviso("Ese look tiene láser: lánzalo con el mouse.",true):S.look===l.id?orden("soltar",{}):orden("look",{...l,suave:+PREF.suave})};
 /* comandos */
 const hist=[];let hi=0;$("#cmd").addEventListener("paste",e=>{const t=(e.clipboardData.getData("text")||"").split(/[\r\n]+/).map(x=>x.trim()).filter(Boolean);if(t.length<2)return;e.preventDefault();if(confirm("¿Enviar estos "+t.length+" comandos, uno por uno?\n\n"+t.join("\n")))t.forEach(c=>{hist.push(c);manda(c)});hi=hist.length});$("#fcmd").onsubmit=e=>{e.preventDefault();const c=$("#cmd").value.trim();if(c&&corre(c)){hist.push(c);hi=hist.length;$("#cmd").value=""}};
 $("#cmd").onkeydown=e=>{if(e.key==="ArrowUp"&&hi>0){e.preventDefault();$("#cmd").value=hist[--hi]}else if(e.key==="ArrowDown"&&hi<hist.length){e.preventDefault();$("#cmd").value=hist[++hi]||""}};
@@ -2477,7 +2516,7 @@ function anima(){requestAnimationFrame(anima);if(++cuadro%2)return;const p=pos()
  if(cuadro%20===0)$$(".pisos button").forEach(b=>b.classList.toggle("hay",b._ids.some(n=>D[n]!=null?D[n]>0:K[n]!=null)));
  if(tab==="fx"&&!quieto.matches)prev.forEach(([t,is])=>{const v=valores({tipo:t,tiempos:t==="respirar"||t==="ola"?4:1,min:8,max:100,...DEMO},5,p,S.bpm);is.forEach((x,i)=>{if(ESC.includes(t))x.style.background=CDEMO[v[i]];else x.style.opacity=v[i]/100})})}
 anima();
-let son=false;function estados(){const c=E.estado==="conectado";document.body.classList.toggle("des",!c);$$("#vivo button,#crear button,#fcmd button,#tap,#negro,#soltar2,#seguro,#copia").forEach(b=>{if(!["edl"].includes(b.id)&&!b.closest("#tabs,#vistas,#mapa")&&!["amplia","quitar","acomoda","listo"].includes(b.id))b.disabled=b.id==="batras"?!c||!S.atras:!c&&!b.classList.contains("libre")&&!(b.closest("#looks")&&edl)});const hp=$("#hprueba");if(hp)hp.disabled=!c;$("#bimp").disabled=!c||leyendo;if($("#lleer").textContent!=="Leyendo…")$("#lleer").disabled=!c}
+let son=false;function estados(){const c=E.estado==="conectado";document.body.classList.toggle("des",!c);$$("#vivo button,#crear button,#fcmd button,#tap,#negro,#soltar2,#tomar,#seguro,#copia").forEach(b=>{if(!["edl"].includes(b.id)&&!b.closest("#tabs,#vistas,#mapa")&&!["amplia","quitar","acomoda","listo"].includes(b.id))b.disabled=b.id==="batras"?!c||!S.atras:!c&&!b.classList.contains("libre")&&!(b.closest("#looks")&&edl)});const hp=$("#hprueba");if(hp)hp.disabled=!c;$("#bimp").disabled=!c||leyendo;if($("#lleer").textContent!=="Leyendo…")$("#lleer").disabled=!c}
 async function sondeo(){if(son)return;son=true;try{const r=await fetch("/api/estado?desde="+ult,{headers:{"X-Luces":TOKEN}});if(r.status===403)return REM?pidePin():location.reload();E=await r.json();escena(E.escena);pRemoto(E.remoto);alerta();if($("#compas").classList.contains("ver"))pReloj();
  const L=$("#log"),abajo=L.scrollHeight-L.scrollTop-L.clientHeight<40,vieja=!ult;E.log.forEach(l=>{if(l.n<=ult)return;ult=l.n;if(!vieja&&l.t==="ma"&&/^\W*error\b|unknown (command|object)|illegal|no rights|not allowed|insufficient/i.test(l.x))aviso("La consola respondió: "+l.x);if(!vieja&&l.t==="av")aviso(l.x);L.append(el("div",{class:l.t},(l.t==="yo"?"> ":"")+l.x))});while(L.childElementCount>500)L.firstChild.remove();if(abajo)L.scrollTop=L.scrollHeight}
  catch(e){E={estado:"caido"}}finally{son=false}
