@@ -31,7 +31,7 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "6.5.0"
+VERSION = "6.5.1"
 REPO = "Brainwasher77/adc-dmx"
 PUERTO_WEB = int(os.environ.get("LUCES_PUERTO", "8765"))
 PUERTO_MA = 30000

@@ -8,7 +8,7 @@ permissions:
 jobs:
   construir:
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - name: Pruebas
@@ -51,4 +51,24 @@ jobs:
           T="$GITHUB_REF_NAME"
           gh release view "$T" >/dev/null 2>&1 || gh release create "$T" --draft --title "ADC-DMX ${T#v}" --generate-notes
           gh release upload "$T" dist/ADC-DMX.zip dist/luces.py dist/version.json --clobber
+          gh release edit "$T" --draft=false --latest
+  motor:
+    # La app se actualiza con luces.py y version.json: se publican en Linux, sin esperar una máquina Mac.
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Pruebas
+        run: python3 -W ignore -m unittest discover pruebas
+      - name: Publicar el motor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          T="$GITHUB_REF_NAME"; V="${T#v}"
+          grep -q "^VERSION = \"$V\"" luces.py
+          mkdir -p motor && cp luces.py motor/luces.py
+          printf '{"version":"%s","sha256":"%s"}\n' "$V" "$(sha256sum luces.py | cut -d' ' -f1)" > motor/version.json
+          gh release view "$T" >/dev/null 2>&1 || gh release create "$T" --title "ADC-DMX $V" --generate-notes
+          gh release upload "$T" motor/luces.py motor/version.json --clobber
           gh release edit "$T" --draft=false --latest
