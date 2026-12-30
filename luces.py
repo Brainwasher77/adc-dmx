@@ -31,7 +31,7 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "6.4.0"
+VERSION = "6.5.0"
 REPO = "Brainwasher77/adc-dmx"
 PUERTO_WEB = int(os.environ.get("LUCES_PUERTO", "8765"))
 PUERTO_MA = 30000
@@ -608,7 +608,8 @@ def servidor_demo():
 SEL = ("pan", "tilt", "zoom", "prisma")      # se mandan con Attribute "..." At, sobre una selección
 ATRIBUTOS = ("dim", "p2", "p3", "p4", "p5", "ef") + SEL
 EF_DIM = ("respirar", "ola", "recorrido", "vaiven", "golpe", "chispas", "strobe", "olazonas")
-EF_CAB = ("abanico", "tijeras", "barrido", "olacab", "locura", "zoomritmo")   # mueven las cabezas
+EF_CAB = ("abanico", "tijeras", "barrido", "olacab", "locura", "zoomritmo", "eje")   # mueven las cabezas
+FORMAS = ("abanico", "tijeras", "barrido", "locura")     # para un solo eje: pan, tilt o zoom
 EF_COLOR = ("color", "cruzado", "relevo")
 EF_PASOS = ("pasos",)     # patrón de 16 pasos por compás
 EF_MOV = ("mov", "movcruz")     # cambian entre posiciones guardadas en el show
@@ -676,6 +677,22 @@ def cabezas(ef, pos, bpm, vel=1.0):
     """Pan, tilt o zoom de cada bloque (piso o zona) en este instante. Un par (a, b) se abre en abanico."""
     paso = int(math.floor(pos / ciclo(ef, bpm, vel)))
     t, s = ef["tipo"], paso % 2 == 0
+    if t == "eje":          # un solo eje; el zoom va entre fino y abierto
+        if ef["eje"] == "zoom":
+            zc, za = OPC["cab"]["zc"], OPC["cab"]["za"]
+            c, A = (zc + za) / 2.0, (za - zc) / 2.0
+        else:
+            c, A = ef["centro"], ef["amp"]
+        fm = ef["forma"]
+        if fm == "abanico":
+            v = (c - A, c + A) if s else (c, c)
+        elif fm == "tijeras":
+            v = (c - A, c + A) if s else (c + A, c - A)
+        elif fm == "barrido":
+            v = (c - A, c - A) if s else (c + A, c + A)
+        else:
+            v = ((c - A, c + A), (c + A, c - A), (c + A, c - A * 0.3), (c - A * 0.3, c + A))[paso % 4]
+        return {ef["eje"]: abanico(*v)}
     c, A, ti, B = ef["pan"], ef["amp"], ef["tilt"], ef["tamp"]
     if t == "zoomritmo":
         return {"zoom": OPC["cab"]["zc"] if s else OPC["cab"]["za"]}
@@ -855,6 +872,8 @@ class Escena:
 
     @classmethod
     def atributos(cls, e):
+        if e["tipo"] == "eje":
+            return (e["eje"],)
         if e["tipo"] in EF_CAB:
             return ("zoom",) if e["tipo"] == "zoomritmo" else ("pan", "tilt")
         return (cls.atributo(e),)
@@ -1007,9 +1026,14 @@ class Escena:
         vistos = set()
         e["bloques"] = [[g for g in b if g in e["grupos"] and not (g in vistos or vistos.add(g))] for b in (bl or [e["grupos"]])]
         e["bloques"] = [b for b in e["bloques"] if b]
+        if t == "eje":
+            if d.get("eje") not in ("pan", "tilt", "zoom") or d.get("forma") not in FORMAS:
+                raise ValueError("movimiento no válido")
+            e.update(eje=d["eje"], forma=d["forma"])
         if t in EF_CAB:
             num = lambda k, dv, lo, hi: max(lo, min(hi, int(round(float(d[k]))))) if d.get(k) is not None else dv
-            e.update(pan=num("pan", 0, -270, 270), amp=num("amp", 60, 0, 270), tilt=num("tilt", 40, -135, 135), tamp=num("tamp", 20, 0, 135))
+            e.update(pan=num("pan", 0, -270, 270), amp=num("amp", 60, 0, 270), tilt=num("tilt", 40, -135, 135), tamp=num("tamp", 20, 0, 135),
+                     centro=num("centro", 0, -270, 270))
         if t in EF_COLOR and len(e["colores"]) < 2:
             raise ValueError("elige al menos dos colores")
         if t in EF_MOV and len(e["colores"]) < 2:
@@ -1032,7 +1056,7 @@ class Escena:
                 if set(viejo["grupos"]) == set(e["grupos"]):
                     viejo["grupos"] = e["grupos"]      # solo cambió el orden del recorrido
                     viejo["bloques"] = e["bloques"]
-                viejo.update({k: e[k] for k in ("tiempos", "min", "max", "colores", "pasos", "modo", "pan", "amp", "tilt", "tamp") if k in e})
+                viejo.update({k: e[k] for k in ("tiempos", "min", "max", "colores", "pasos", "modo", "pan", "amp", "tilt", "tamp", "centro", "forma") if k in e})
             else:
                 self.ma.comprobar()
                 for a in self.atributos(e):
@@ -2203,7 +2227,12 @@ footer .fila{flex-wrap:nowrap}footer label{color:var(--s);white-space:nowrap}
 #luzb{width:12px;height:12px;border-radius:50%;background:var(--v);opacity:.15;flex:none}
 #bpm{width:68px;font:600 16px var(--mono);text-align:center;padding:6px}
 #gmc{flex:1}
-#soltar2,#tomar{white-space:nowrap}#motira{height:8px;border-radius:4px;background:var(--l);overflow:hidden;margin-top:10px}#motira i{display:block;height:100%;width:0;background:var(--v)}#monom.drop{color:var(--v)}.rap input[type=range]{width:min(360px,100%);accent-color:var(--m)}#velc{gap:4px;align-items:center;flex-wrap:nowrap}#velc button{min-width:40px;padding:6px;font:600 18px var(--mono)}#vel{font:600 14px var(--mono);min-width:64px;text-align:center}#soltar2.hay,#soltar2.hay:hover:not(:disabled){background:var(--v);color:#15200b;font-weight:600}
+#soltar2,#tomar{white-space:nowrap}.moah{position:sticky;top:-1px;z-index:3;margin:14px 0 18px;padding:12px 14px;box-shadow:0 8px 18px #0006}.moah .cab{margin-bottom:8px}.moah h3{margin:0;font-size:15px}
+.lzs{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:10px}.lzs i{flex:none;width:13px;height:13px;border-radius:50%;transition:opacity .08s}.lzs i.no{background:none;border:1.5px solid var(--l)}
+.chips{display:flex;flex-wrap:wrap;gap:6px}.chipa{display:inline-flex;align-items:center;gap:4px;background:var(--m2);border-radius:999px;padding:3px 4px 3px 12px;font-size:13.5px;min-height:30px}.chipa.fijo{background:none;border:1px solid var(--l);padding-right:12px;color:var(--s)}.chipa button{min-height:24px;min-width:24px;padding:0 6px;background:none;border-radius:999px;font-size:16px;line-height:1}.chipa.mo{background:#acE77522;border:1px solid var(--v)}.chipa.mo.ya{background:var(--v);color:#15200b}.chipa.mo button{font-size:13px}
+.mog{display:grid;gap:10px}.mof{display:grid;grid-template-columns:62px minmax(0,1fr);align-items:center;gap:10px}.mol{color:var(--s);font-size:13px;font-weight:600;text-transform:uppercase;letter-spacing:.04em}.mob{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.mob button{min-height:42px;padding:6px 14px}.mob button.go{border:1px solid var(--v);color:var(--v);font-weight:600}.mob button.num{min-width:48px;font-family:var(--mono)}.mob button.sw{width:34px;min-height:34px;padding:0;border-radius:50%}.mob button[aria-pressed=true]{background:var(--m);color:#1d1126;font-weight:600}.mob select{min-height:42px;max-width:240px}
+.moop{display:grid;gap:8px;margin:-2px 0 4px 72px;padding:10px;border:1px solid var(--l);border-radius:12px}.mor{display:inline-flex;align-items:center;gap:6px;color:var(--s);font-size:13px;margin-left:6px}.mor input{width:110px;accent-color:var(--m)}.mor small{font-family:var(--mono);min-width:36px}
+@media(max-width:640px){.mof{grid-template-columns:1fr;gap:4px}.moop{margin-left:0}.mor input{width:90px}}#velc{gap:4px;align-items:center;flex-wrap:nowrap}#velc button{min-width:40px;padding:6px;font:600 18px var(--mono)}#vel{font:600 14px var(--mono);min-width:64px;text-align:center}#soltar2.hay,#soltar2.hay:hover:not(:disabled){background:var(--v);color:#15200b;font-weight:600}
 #negro{background:#3d2322;border-color:var(--r);position:relative;overflow:hidden;min-width:172px;min-height:44px;touch-action:none;user-select:none;-webkit-user-select:none}
 #negro i{position:absolute;inset:0;background:var(--r);transform:scaleX(0);transform-origin:left}
 #negro.carga i{transform:scaleX(1);transition:transform .6s linear}#negro span{position:relative}
@@ -2304,13 +2333,9 @@ input[type=range]{accent-color:var(--m)}
  <div class="zona solo"><div class="cab"><h2>Seguir la energía</h2></div><p class="nota" style="margin-top:0">Oye los graves con el micrófono. Cuando el bombo se va, entra el patrón suave; cuando vuelve, el fuerte.</p><div class="fila" id="rene"></div></div>
 </section>
 <section id="momentos">
- <div class="ahora"><div class="q"><small id="mofu">Momentos</small><div class="nom" id="monom">Listo</div><div id="motira"><i></i></div></div>
-  <div class="rdos"><button id="moya" class="pri">Drop ya</button><button id="mocorte" title="Todo a negro un tiempo y vuelve">Negro 1 tiempo</button><button id="mopara" class="libre">Cancelar</button></div></div>
- <p class="nota">El drop cae en el 1 de un compás. Si no cuadra con la canción, pulsa «El 1 es ahora» en Ritmo justo en el primer golpe.</p>
- <div class="zona"><div class="cab"><h2>Dónde</h2></div><div id="mopis"></div></div>
- <div class="zona"><div class="cab"><h2>Drop</h2><div class="der"><button id="modrop" class="pri">Armar drop</button></div></div><div class="rap" id="modro"></div></div>
- <div class="zona"><div class="cab"><h2>Cabezas</h2><div class="der"><button id="mocabp" class="chi libre">Parar cabezas</button></div></div><div class="rap" id="mocab"></div></div>
- <div class="zona"><div class="cab"><h2>Especiales</h2></div><div class="rap" id="moesp"></div></div>
+ <div id="mopis"></div>
+ <div class="caja moah" id="moah"><div class="cab"><h3 id="motit">Ahora</h3><div class="der"><button id="mosol" class="chi">Soltar zona</button></div></div><div class="lzs" id="motira"></div><div class="chips" id="mochips"></div></div>
+ <div class="mog" id="mog"></div>
 </section>
 <section id="crear"><div class="crear">
  <div class="caja"><div class="cab"><h3 id="seltxt">1. Elige luces</h3><div class="der"><button id="acomoda" class="lim chi solo">Acomodar</button><button id="listo" class="pri chi">Listo</button><button id="amplia" class="lim chi">Ampliar</button><button id="quitar" class="lim chi">Ninguna</button></div></div><p id="pista"></p><div class="tabs" id="vistas" style="margin:0 0 14px"></div><div id="mapa" class="mapa"></div><div id="grupos"></div></div>
@@ -2353,7 +2378,7 @@ input[type=range]{accent-color:var(--m)}
 let TOKEN="__TOKEN__";const REM=__REMOTA__,$=q=>document.querySelector(q),$$=q=>[...document.querySelectorAll(q)];
 const ZONAS=[["Todo",/\btodo|\ball\b/i],["Infierno",/infierno/i],["Purgatorio",/purga|royal|absolut/i],["Cielo",/cielo|ni[nñ]os/i],["Paraíso",/para[ií]so/i],["Inframundo",/inframundo/i],["Tierra",/tierra/i],["Cabina DJ",/cabina|\bdj\b/i],["Escaleras",/escalera/i],["Humo y láser",/humo|l[aá]ser|haze|smoke/i]];
 const COL=[[/fern green/i,"#4f9a3d"],[/white|blanco|open/i,"#ffffff"],[/\bred\b|rojo/i,"#f01818"],[/green|verde/i,"#1fc93a"],[/blue|azul/i,"#1f46ff"],[/cyan|cian/i,"#19dcf0"],[/magenta/i,"#f01fd0"],[/yellow|amarillo/i,"#ffe11f"],[/\blav/i,"#b79bff"],[/orange|naranja/i,"#ff8a14"],[/[aá]mbar|amber/i,"#ffb01f"],[/\buv\b/i,"#5a18d6"],[/pink|rosad/i,"#ff7ab8"],[/\bcto\b/i,"#ffc98a"],[/\bctb\b/i,"#bcdcff"],[/maroon/i,"#7d1024"]];
-const EFS=[["respirar","Respirar","Todas suben y bajan juntas"],["ola","Ola","La luz pasa de una a otra, suave"],["recorrido","Recorrido","Prende una luz a la vez"],["vaiven","Ida y vuelta","Recorre y se devuelve"],["golpe","Golpe","Destello al ritmo que se apaga"],["chispas","Chispas","Una luz al azar en cada tiempo"],["strobe","Strobe","Destellos rápidos, todas juntas"],["color","Cambio de color","Todas cambian juntas"],["cruzado","Color cruzado","Cada luz con un color distinto"],["relevo","Relevo","El color nuevo entra luz por luz"]],EFM=[["mov","Mover juntas","Todas van a la misma posición"],["movcruz","Cruzar","Cada cabeza va a una posición distinta"]],MOVS=["mov","movcruz"],EFC=[["abanico","Abanico","Se abren y se cierran"],["tijeras","Tijeras","Se cruzan de lado a lado"],["barrido","Barrido","Todas barren juntas"],["olacab","Ola","Suben y bajan en ola"],["locura","Locura","Cambian de figura en cada paso"],["zoomritmo","Zoom al ritmo","Haz fino y abierto al ritmo"]],CABS=EFC.map(x=>x[0]);
+const EFS=[["respirar","Respirar","Todas suben y bajan juntas"],["ola","Ola","La luz pasa de una a otra, suave"],["recorrido","Recorrido","Prende una luz a la vez"],["vaiven","Ida y vuelta","Recorre y se devuelve"],["golpe","Golpe","Destello al ritmo que se apaga"],["chispas","Chispas","Una luz al azar en cada tiempo"],["strobe","Strobe","Destellos rápidos, todas juntas"],["color","Cambio de color","Todas cambian juntas"],["cruzado","Color cruzado","Cada luz con un color distinto"],["relevo","Relevo","El color nuevo entra luz por luz"]],EFM=[["mov","Mover juntas","Todas van a la misma posición"],["movcruz","Cruzar","Cada cabeza va a una posición distinta"]],MOVS=["mov","movcruz"],EFC=[["abanico","Abanico","Se abren y se cierran"],["tijeras","Tijeras","Se cruzan de lado a lado"],["barrido","Barrido","Todas barren juntas"],["olacab","Ola","Suben y bajan en ola"],["locura","Locura","Cambian de figura en cada paso"],["zoomritmo","Zoom al ritmo","Haz fino y abierto al ritmo"]],CABS=[...EFC.map(x=>x[0]),"eje"];
 const NEF=Object.fromEntries([...EFS,...EFM,...EFC.map(x=>[x[0],"Cabezas: "+x[1]]),["pasos","Patrón rítmico"],["olazonas","Ola entre pisos"]].map(e=>[e[0],e[1]])),ESC=["color","cruzado","relevo"],TP={p2:"Posición",p3:"Gobo",p4:"Color",p5:"Beam",ef:"Efecto del show"};
 let C={grupos:[],macros:[],presets:[],ejecutores:[],favoritos:[],looks:[],efectos:[],lugar:"",posiciones:{},midi:{}},E={estado:"desconectado"},S={base:[],efectos:[],bpm:120,pos:0,look:""},sel=new Set(),tab="p4",ult=0,vex={},edl=false,verSN=false;
 const aj={tiempos:1,min:0,max:100,colores:[],movs:[],mt:8};
@@ -2409,7 +2434,7 @@ function valores(e,n,pos,bpm){if(e.tipo==="pasos"){const g=golpes(e.pasos),q=Mat
  return k.map(x=>e.min+(e.max-e.min)*x)}
 /* escena que llega del motor */
 let firma="",tS=performance.now();const pos=()=>S.pos+(performance.now()-tS)/60000*S.bpm;
-function escena(x){S=x;tS=performance.now();if(probada!=null&&x.prueba!==probada&&tS-probT>2500){probada=null;pHerr()}const f=JSON.stringify([x.base,x.efectos,x.look,!!x.auto]);if(document.activeElement!==$("#bpm"))$("#bpm").value=Math.round(x.bpm);$("#vel").textContent=VTXT(x.vel||1);$("#vmas").disabled=(x.vel||1)>=16;$("#vmenos").disabled=(x.vel||1)<=.25;if(f!==firma){firma=f;pAire();pPanel();pLooks();pRitmo();if($("#momentos").classList.contains("ver"))pMomentos();sincDim();estados()}else $("#batras").disabled=!x.atras||E.estado!=="conectado"}
+function escena(x){S=x;tS=performance.now();if(probada!=null&&x.prueba!==probada&&tS-probT>2500){probada=null;pHerr()}const f=JSON.stringify([x.base,x.efectos,x.look,!!x.auto,!!x.mom]);if(document.activeElement!==$("#bpm"))$("#bpm").value=Math.round(x.bpm);$("#vel").textContent=VTXT(x.vel||1);$("#vmas").disabled=(x.vel||1)>=16;$("#vmenos").disabled=(x.vel||1)<=.25;if(f!==firma){firma=f;pAire();pPanel();pLooks();pRitmo();if($("#momentos").classList.contains("ver"))pMomentos();sincDim();estados()}else $("#batras").disabled=!x.atras||E.estado!=="conectado"}
 const suyo=(g,a)=>{const b=S.base.find(x=>x[0]===g&&x[1]===a);return b&&b[2]};
 function sincDim(){if(cola.dim&&cola.dim.b)return;const v=[...sel].map(g=>suyo(g,"dim"));dim.pinta(v.length&&v.every(x=>x===v[0])&&v[0]!=null?v[0]:null)}
 /* lugar: "Piso / Zona: tipo 1-4, 7=Nombre; otro 10" */
@@ -2680,48 +2705,63 @@ $("#gfav").onclick=async()=>{const f=[];for(const r of $$("#edfav .fav")){const 
  if(modo==="cmd")f.push({nombre,modo,cmd:v,confirmar:i[2].checked});else{if(!/^\d+\.\d+$/.test(v))return aviso("«"+nombre+"»: escribe página.ejecutor, por ejemplo 1.120.");f.push({nombre,modo,ejec:v,cmd:"Toggle Executor "+v})}}
  try{carga((await api("config",{favoritos:f})).config);aviso("Botones guardados.",true)}catch(e){aviso(e.message)}};
 function carga(c){C=c;C.looks=C.looks||[];const q=leeLugar(C.lugar||"");LUG=q.Z;LAMP=q.M;if(document.activeElement!==$("#lugar"))$("#lugar").value=C.lugar||"";[...sel].forEach(n=>n<0&&!LAMP[-n]&&sel.delete(n));pRapidez();pMidi();const ids=new Set(C.grupos.map(g=>g.n));[...sel].forEach(n=>n<0||ids.has(n)||sel.delete(n));$("#edfav").replaceChildren();C.favoritos.forEach(filaFav);$("#pag").value=C.pagina||1;calculaPos();pGrupos();pPanel();pVivo();pAire();pMini();pLooks();pRitmo();pCab();pMomentos();estados()}
-/* momentos: drop con cuenta, cabezas, especiales */
-const mo={zonas:new Set(),sub:+(PREF.moSub||16),golpe:+(PREF.moGolpe||4),color:0,desp:"",strobe:PREF.moStrobe!=="0",laser:false,prisma:PREF.moPrisma!=="0",amp:+(PREF.moAmp||70),tilt:+(PREF.moTilt||40),tiem:+(PREF.moTiem||1),cumPos:0};
+/* momentos: rápido de lanzar, un eje por fila, y siempre a la vista lo que tiene la zona */
+const mo={zonas:new Set(),golpe:+(PREF.moGolpe||4),color:0,desp:"",strobe:PREF.moStrobe!=="0",laser:false,prisma:PREF.moPrisma!=="0",panAmp:+(PREF.moPanAmp||60),tiltC:+(PREF.moTilt||40),tiltAmp:+(PREF.moTiltAmp||25),tiem:+(PREF.moTiem||1),cumPos:0,op:false};
+const EJES=[["pan","Pan"],["tilt","Tilt"],["zoom","Zoom"]],FORM=[["abanico","Abanico"],["tijeras","Tijeras"],["barrido","Barrido"],["locura","Locura"]],FZ={abanico:"Abanico",tijeras:"Cruce",barrido:"Al ritmo",locura:"Locura"};
+const nomEf=e=>e.tipo==="eje"?(EJES.find(x=>x[0]===e.eje)||[0,e.eje])[1]+": "+(e.eje==="zoom"?FZ[e.forma]:(FORM.find(x=>x[0]===e.forma)||[0,e.forma])[1]):(NEF[e.tipo]||e.tipo);
 const moZ=()=>ZL().filter(z=>!mo.zonas.size||mo.zonas.has(z.nombre)),moLuces=()=>moZ().flatMap(z=>idsZ(z,t=>!NOLUZ.test(t))),esCab=t=>/wash|beam/i.test(t),moCab=()=>moZ().map(z=>ordenaPos(idsZ(z,esCab))).filter(b=>b.length),moHeads=()=>moCab().flat();
 const moCambia=(zs,pon)=>{zs.forEach(z=>pon?mo.zonas.add(z.nombre):mo.zonas.delete(z.nombre));if(ZL().every(z=>mo.zonas.has(z.nombre)))mo.zonas.clear();pMomentos()};
-const ejDe=k=>((C.cabezas||{})[k]||"").split(/\s+/).filter(Boolean);
-const pColor=re=>coloresP().find(p=>re.test(p.nombre));
+const ejDe=k=>((C.cabezas||{})[k]||"").split(/\s+/).filter(Boolean),pColor=re=>coloresP().find(p=>re.test(p.nombre)),nomP=(t,n)=>{const p=C.presets.find(p=>p.tipo===t&&p.n===n);return p?p.nombre:t+"."+n};
 function lanzaDrop(sub,midi,extra={}){const L=moLuces();if(!L.length)return aviso("Primero escribe tus zonas en Ajustes → Zonas y luces del lugar.",true);let las=mo.laser;if(las&&(midi?performance.now()-laserT>30000:!okLaserN())){las=false;if(midi)aviso("Drop sin láser: confírmalo una vez con el mouse.",true)}
- const l=C.looks.find(x=>x.id===mo.desp);return orden("momento",{accion:"drop",tiempos:sub,golpe:mo.golpe,luces:L,cab:moCab(),color:mo.color,prisma:mo.prisma,ejec:[...(mo.strobe?ejDe("ejec"):[]),...(las?ejDe("laser"):[])],despues:l||null,amp:mo.amp,tilt:mo.tilt,...extra})}
+ const l=C.looks.find(x=>x.id===mo.desp);return orden("momento",{accion:"drop",tiempos:sub,golpe:mo.golpe,luces:L,cab:moCab(),color:mo.color,prisma:mo.prisma,ejec:[...(mo.strobe?ejDe("ejec"):[]),...(las?ejDe("laser"):[])],despues:l||null,amp:mo.panAmp,tilt:mo.tiltC,...extra})}
 const corteYa=()=>{const L=moLuces();if(L.length)orden("momento",{accion:"corte",luces:L})};
-const cabVa=()=>{const h=moHeads();return S.efectos.find(e=>CABS.includes(e.tipo)&&e.tipo!=="zoomritmo"&&e.grupos.some(g=>h.includes(g)))};
-const zoomVa=()=>{const h=moHeads();return S.efectos.find(e=>e.tipo==="zoomritmo"&&e.grupos.some(g=>h.includes(g)))};
-function cabFig(t,forzar){const b=moCab();if(!b.length)return aviso("En esas zonas no hay wash ni beam.",true);const va=t==="zoomritmo"?zoomVa():cabVa();if(va&&va.tipo===t&&!forzar)return orden("parar",{id:va.id});return orden("efecto",{tipo:t,bloques:b,tiempos:mo.tiem,pan:0,amp:mo.amp,tilt:mo.tilt,tamp:Math.round(mo.amp/3),...(va&&va.tipo===t?{id:va.id}:{})})}
-let moT;const moAjusta=()=>{clearTimeout(moT);moT=setTimeout(()=>{const v=cabVa();if(v)cabFig(v.tipo,true)},120)};
+const ejeVa=ax=>{const h=moHeads();return S.efectos.find(e=>e.tipo==="eje"&&e.eje===ax&&e.grupos.some(g=>h.includes(g)))};
+const parEje=ax=>({centro:ax==="tilt"?mo.tiltC:0,amp:ax==="pan"?mo.panAmp:ax==="tilt"?mo.tiltAmp:0});
+function eje(ax,forma,forzar){const b=moCab(),h=b.flat();if(!h.length)return aviso("En esa zona no hay cabezas (wash o beam).",true);const va=ejeVa(ax);if(va&&va.forma===forma&&!forzar)return orden("parar",{id:va.id});return orden("efecto",{tipo:"eje",eje:ax,forma,bloques:b,tiempos:mo.tiem,...parEje(ax),...(va&&mismos(va.grupos,h)?{id:va.id}:{})})}
+function ejeQuieto(ax,val){const h=moHeads();if(!h.length)return aviso("En esa zona no hay cabezas (wash o beam).",true);orden("poner",{grupos:h,attr:ax,val:val??(ax==="tilt"?mo.tiltC:0)})}
+let moT;const moAjusta=ax=>{clearTimeout(moT);moT=setTimeout(()=>(ax?[ax]:["pan","tilt","zoom"]).forEach(a=>{const v=ejeVa(a);if(v)eje(a,v.forma,true)}),120)};
 function olaPisos(){const Z=moZ(),P=[];Z.forEach(z=>{const k=mo.zonas.size&&new Set(Z.map(x=>x.piso)).size<2?z.nombre:(z.piso||z.nombre);let b=P.find(x=>x[0]===k);if(!b)P.push(b=[k,[]]);b[1].push(...idsZ(z,t=>!NOLUZ.test(t)))});const bl=P.map(x=>x[1]).filter(b=>b.length);if(bl.length<2)return aviso("Elige dos pisos o zonas o más.",true);const va=S.efectos.find(e=>e.tipo==="olazonas");if(va)return orden("parar",{id:va.id});orden("efecto",{tipo:"olazonas",bloques:bl,tiempos:mo.tiem,min:0,max:100})}
 function strobeYa(){const L=moLuces();const va=S.efectos.find(e=>e.tipo==="strobe"&&e.grupos.some(g=>L.includes(g)));if(va)return orden("parar",{id:va.id});if(L.length)orden("efecto",{tipo:"strobe",grupos:L,tiempos:.25,min:0,max:100})}
+function prismaYa(){const h=moHeads(),cab=C.cabezas||{};if(!h.length)return;const on=h.every(n=>suyo(n,"prisma")===(cab.pd??50));orden("poner",{grupos:h,attr:"prisma",val:on?(cab.pf??0):(cab.pd??50)})}
 function cumplePrepara(){const L=moLuces(),c=pColor(/orange|amber|naranja|cto|warm|ambar|ámbar/i)||pColor(/yellow|amarill/i);if(!L.length)return;orden("soltar",{grupos:L});orden("poner",{grupos:L,attr:"dim",val:25,junto:true});if(c)orden("poner",{grupos:L,attr:"p4",val:c.n,junto:true});if(mo.cumPos&&moHeads().length)orden("poner",{grupos:moHeads(),attr:"p2",val:mo.cumPos,junto:true})}
-function cumpleAhora(){const w=pColor(/white|blanco/i),c0=mo.color;mo.color=w?w.n:0;const d=mo.desp;mo.desp="";lanzaDrop(0,false,{golpe:8});mo.color=c0;mo.desp=d}
-function pMomentos(){if(!$("#mopis"))return;[...mo.zonas].forEach(n=>LUG.some(z=>z.nombre===n)||mo.zonas.delete(n));
+function cumpleAhora(){const w=pColor(/white|blanco/i),c0=mo.color,d=mo.desp;mo.color=w?w.n:0;mo.desp="";lanzaDrop(0,false,{golpe:8});mo.color=c0;mo.desp=d}
+const PCOL=()=>Object.fromEntries(C.presets.filter(p=>p.tipo==="4").map(p=>[p.n,colorDe(p.nombre)[0]||"#fff"]));
+function pAhora(){const ids=[...new Set([...moLuces(),...moHeads()])],Z=moZ(),cuantas=ZL().length;const pis=[...new Set(Z.map(z=>z.piso||z.nombre))],todoPiso=pis.every(pi=>ZL().filter(z=>(z.piso||z.nombre)===pi).every(z=>mo.zonas.has(z.nombre)));$("#motit").textContent="Ahora en "+(!mo.zonas.size?"todo el lugar":Z.length<=2?Z.map(z=>z.nombre).join(" y "):todoPiso&&pis.length<=2?pis.join(" y "):Z.length+" zonas");
+ const ch=[],chip=(t,f,extra)=>ch.push(el("span",{class:"chipa"+(extra||"")},t,...(f?[el("button",{class:"libre","aria-label":"Quitar "+t,title:"Quitar",onclick:f},"×")]:[])));
+ if(S.mom&&S.mom.tipo)ch.push(el("span",{class:"chipa mo",id:"mochm"},el("b",{id:"mocnt"},"Drop"),el("button",{class:"libre",onclick:()=>orden("momento",{accion:"parar"})},"Cancelar")));
+ S.efectos.filter(e=>e.grupos.some(g=>ids.includes(g))).forEach(e=>chip(nomEf(e)+(e.grupos.some(g=>!ids.includes(g))?" · y otras zonas":""),()=>orden("parar",{id:e.id})));
+ const B=S.base.filter(([g])=>ids.includes(g)),vals=a=>[...new Set(B.filter(b=>b[1]===a).map(b=>b[2]))],rango=(v,u)=>v.length===1?v[0]+u:Math.min(...v)+"–"+Math.max(...v)+u;
+ {const v=vals("dim");if(v.length)chip("Intensidad "+rango(v," %"),0," fijo")}{const v=vals("p4");if(v.length)chip("Color "+v.map(n=>nomP("4",n)).join(", "),0," fijo")}{const v=vals("p2");if(v.length)chip("Posición "+v.map(n=>nomP("2",n)).join(", "),0," fijo")}
+ [["pan","Pan","°"],["tilt","Tilt","°"],["zoom","Zoom","°"],["prisma","Prisma",""]].forEach(([a,n,u])=>{const v=vals(a);if(v.length)chip(n+" "+rango(v,u),0," fijo")});
+ if(!ch.length)ch.push(el("span",{class:"nota",style:"margin:0"},"La app no tiene nada aquí: estas luces siguen lo que mande la consola."));
+ $("#mochips").replaceChildren(...ch);$("#mosol").style.display=ch.length&&(B.length||S.efectos.some(e=>e.grupos.some(g=>ids.includes(g))))?"":"none";
+ $("#motira").replaceChildren(...moLuces().map(n=>{const i=el("i");i._n=n;i.title=(LAMP[-n]&&(LAMP[-n].nombre||LAMP[-n].tipo+" "+(-n)))||n;return i}));pMoReloj()}
+function pMoReloj(){const m=S.mom,c=$("#mocnt"),p=pos();let fase="";if(m&&m.tipo){const f=Math.max(0,m.faltan-(p-S.pos)),sub=m.sub||0;fase=m.tipo==="corte"?"corte":f<=0?"golpe":sub&&f<=1?"corte":"subida";if(c){c.textContent=m.tipo==="corte"?"Negro":f<=0?"¡DROP!":(f>sub&&sub?"Drop en "+Math.ceil(f)+" · esperando el 1":"Drop en "+Math.ceil(f));$("#mochm").classList.toggle("ya",f<=0)}}
+ const D={},K={};S.base.forEach(([g,a,v])=>{if(a==="dim")D[g]=v;if(a==="p4")K[g]=v});S.efectos.forEach(e=>{if(MOVS.includes(e.tipo)||CABS.includes(e.tipo))return;const v=valores(e,e.grupos.length,p,S.bpm);e.grupos.forEach((g,i)=>(ESC.includes(e.tipo)?K:D)[g]=v[i])});
+ const ML=m&&m.tipo?new Set(moLuces()):null,PC=pColor._c||(pColor._c=PCOL());$$("#motira i").forEach(i=>{let d=D[i._n],k=K[i._n];if(ML&&ML.has(i._n)&&fase==="corte")d=0;else if(ML&&ML.has(i._n)&&fase==="golpe")d=100;const nada=d==null&&k==null;i.className=nada?"no":"";i.style.background=nada?"":PC[k]||"#fff";i.style.opacity=nada?1:Math.max(.12,(d??100)/100)})}
+function pMomentos(){if(!$("#mopis"))return;pColor._c=null;[...mo.zonas].forEach(n=>LUG.some(z=>z.nombre===n)||mo.zonas.delete(n));
  $("#mopis").replaceChildren(LUG.length?pickPiso(z=>mo.zonas.has(z.nombre),moCambia,{on:!mo.zonas.size,solo:!mo.zonas.size,f:()=>{mo.zonas.clear();pMomentos()}}):el("p",{class:"nota"},"Escribe tus zonas en Ajustes → Zonas y luces del lugar."));
- const seg=(ops,v,f,n)=>el("div",{class:"seg",role:"group","aria-label":n},...ops.map(([x,t])=>el("button",{class:"libre","aria-pressed":v===x,onclick:()=>{f(x);pMomentos()}},t))),tog=(n,on,f)=>el("button",{class:"libre","aria-pressed":on,onclick:()=>{f(!on);pMomentos()}},n),vis=new Set(),cols=coloresP().filter(p=>{const c=colorDe(p.nombre)[0];return!vis.has(c)&&vis.add(c)});
- const sl=el("select",{"aria-label":"Después del drop",onchange:()=>mo.desp=sl.value},el("option",{value:""},"Volver a como estaba"),...C.looks.map(l=>el("option",{value:l.id},l.nombre)));sl.value=mo.desp;
- $("#modro").replaceChildren(el("span",{},"Subida"),seg([[0,"Sin subida"],[8,"8"],[16,"16"],[32,"32 tiempos"]],mo.sub,x=>{mo.sub=x;pref("moSub",x)},"Subida"),
-  el("span",{},"Golpe"),seg([[2,"½ compás"],[4,"1"],[8,"2"],[16,"4 compases"]],mo.golpe,x=>{mo.golpe=x;pref("moGolpe",x)},"Golpe"),
-  el("span",{},"Color"),el("div",{class:"op col"},el("button",{class:"libre","aria-pressed":!mo.color,onclick:()=>{mo.color=0;pMomentos()}},"Igual"),...cols.map(p=>el("button",{class:"libre",title:p.nombre,"aria-label":p.nombre,"aria-pressed":mo.color===p.n,style:"background:"+colorDe(p.nombre)[0],onclick:()=>{mo.color=p.n;pMomentos()}}))),
-  el("span",{},"Con"),el("div",{class:"op"},tog("Strobe ("+(ejDe("ejec").join(", ")||"sin ejecutor")+")",mo.strobe,v=>{mo.strobe=v;pref("moStrobe",v?"1":"0")}),tog("Láser",mo.laser,v=>mo.laser=v),tog("Prisma",mo.prisma,v=>{mo.prisma=v;pref("moPrisma",v?"1":"0")})),
-  el("span",{},"Después"),sl);
- const cv=cabVa(),zv=zoomVa(),rg=(min,max,v,f,n)=>{const r=el("input",{type:"range",min,max,value:v,"aria-label":n,oninput:()=>{f(+r.value);moAjusta()},onchange:()=>pMomentos()});return r},h=moHeads();
- $("#mocab").replaceChildren(el("span",{},"Figura"),el("div",{class:"op"},el("button",{"aria-pressed":false,onclick:()=>{if(!h.length)return;orden("poner",{grupos:h,attr:"pan",val:0});orden("poner",{grupos:h,attr:"tilt",val:mo.tilt,junto:true})}},"Al centro"),...EFC.filter(x=>x[0]!=="zoomritmo").map(([t,n,d])=>el("button",{title:d,"aria-pressed":!!cv&&cv.tipo===t,onclick:()=>cabFig(t)},n))),
-  el("span",{},"Apertura"),rg(0,180,mo.amp,v=>{mo.amp=v;pref("moAmp",v)},"Apertura en grados"),
-  el("span",{},"Altura"),rg(-90,90,mo.tilt,v=>{mo.tilt=v;pref("moTilt",v)},"Altura (tilt) en grados"),
-  el("span",{},"Dura"),seg([[.25,"¼"],[.5,"½"],[1,"1"],[2,"2"],[4,"4"]],mo.tiem,x=>{mo.tiem=x;pref("moTiem",x);moAjusta()},"Tiempos por paso"),
-  el("span",{},"Zoom"),el("div",{class:"op"},el("button",{onclick:()=>h.length&&orden("poner",{grupos:h,attr:"zoom",val:(C.cabezas||{}).zc??4})},"Haz fino"),el("button",{onclick:()=>h.length&&orden("poner",{grupos:h,attr:"zoom",val:(C.cabezas||{}).za??40})},"Abierto"),el("button",{"aria-pressed":!!zv,onclick:()=>cabFig("zoomritmo")},"Al ritmo")),
-  el("span",{},"Prisma"),el("div",{class:"op"},el("button",{onclick:()=>h.length&&orden("poner",{grupos:h,attr:"prisma",val:(C.cabezas||{}).pd??50})},"Dentro"),el("button",{onclick:()=>h.length&&orden("poner",{grupos:h,attr:"prisma",val:(C.cabezas||{}).pf??0})},"Fuera")));
- const ps=C.presets.filter(p=>p.tipo==="2"),sp=el("select",{"aria-label":"Posición del cumpleañero",onchange:()=>mo.cumPos=+sp.value},el("option",{value:0},"Sin mover las cabezas"),...ps.map(p=>el("option",{value:p.n},p.nombre)));sp.value=mo.cumPos;
- $("#moesp").replaceChildren(el("span",{},"Ola entre pisos"),el("div",{class:"op"},el("button",{"aria-pressed":S.efectos.some(e=>e.tipo==="olazonas"),onclick:olaPisos},"Ola entre pisos")),
-  el("span",{},"Strobe"),el("div",{class:"op"},el("button",{"aria-pressed":S.efectos.some(e=>e.tipo==="strobe"),onclick:strobeYa},"Strobe")),
-  el("span",{},"Cumpleaños"),el("div",{class:"op"},sp,el("button",{onclick:cumplePrepara},"Preparar"),el("button",{class:"pri",onclick:cumpleAhora},"¡Ahora!")));estados()}
-function pMoReloj(){const m=S.mom,n=$("#monom");$("#mopara").style.display=m?"":"none";if(!m){n.textContent="Listo";n.className="nom";$("#mofu").textContent="Momentos";$("#motira i").style.width="0";return}
- const f=Math.max(0,m.faltan-(pos()-S.pos)),sub=m.sub||0;let t,fu;if(m.tipo==="corte"){t="Negro";fu="Corte"}else if(f<=0){t="¡DROP!";fu="Golpe"}else if(f>sub&&sub){t="Drop en "+Math.ceil(f);fu="Esperando el 1"}else if(f<=1&&sub){t="Drop en 1";fu="Corte"}else{t="Drop en "+Math.ceil(f);fu=sub?"Subida":"Drop"}
- n.textContent=t;n.className="nom"+(f<=0?" drop":"");$("#mofu").textContent=fu;$("#motira i").style.width=(sub?Math.min(100,Math.max(0,(1-f/sub)*100)):100)+"%"}
-$("#modrop").onclick=()=>lanzaDrop(mo.sub);$("#moya").onclick=()=>lanzaDrop(0);$("#mocorte").onclick=corteYa;$("#mopara").onclick=()=>orden("momento",{accion:"parar"});
-$("#mocabp").onclick=()=>{const h=moHeads();S.efectos.filter(e=>CABS.includes(e.tipo)&&e.grupos.some(g=>h.includes(g))).forEach(e=>orden("parar",{id:e.id}))};
+ const b=(t,on,f,cl)=>el("button",{class:"libre"+(cl?" "+cl:""),"aria-pressed":!!on,onclick:f},t),fila=(n,...x)=>el("div",{class:"mof"},el("span",{class:"mol"},n),el("div",{class:"mob"},...x)),
+  rg=(n,min,max,v,f,ax)=>el("label",{class:"mor"},n,(()=>{const r=el("input",{type:"range",min,max,value:v,"aria-label":n,oninput:()=>{f(+r.value);r.nextSibling.textContent=r.value+"°";moAjusta(ax)}});return r})(),el("small",{},v+"°")),
+  h=moHeads(),fijo=(ax,val)=>!ejeVa(ax)&&h.length>0&&h.every(n=>suyo(n,ax)===val),cab=C.cabezas||{},vis=new Set(),cols=coloresP().filter(p=>{const c=colorDe(p.nombre)[0];return!vis.has(c)&&vis.add(c)});
+ const ejeF=(ax,lab)=>FORM.map(([f,n])=>{const v=ejeVa(ax);return b(lab?lab[f]:n,v&&v.forma===f,()=>eje(ax,f))});
+ const sl=el("select",{"aria-label":"Después del drop",onchange:()=>mo.desp=sl.value},el("option",{value:""},"Al terminar: como estaba"),...C.looks.map(l=>el("option",{value:l.id},"Al terminar: "+l.nombre)));sl.value=mo.desp;
+ const ps=C.presets.filter(p=>p.tipo==="2"),sp=el("select",{"aria-label":"Posición del cumpleañero",onchange:()=>mo.cumPos=+sp.value},el("option",{value:0},"Cabezas: no moverlas"),...ps.map(p=>el("option",{value:p.n},"Cabezas a: "+p.nombre)));sp.value=mo.cumPos;
+ const rr=()=>{pMomentos()};
+ $("#mog").replaceChildren(
+  fila("Drop",b("8",0,()=>lanzaDrop(8),"num"),b("16",0,()=>lanzaDrop(16),"num"),b("32",0,()=>lanzaDrop(32),"num"),b("Ya",0,()=>lanzaDrop(0),"go"),b("Negro",0,corteYa),b("⚙",mo.op,()=>{mo.op=!mo.op;rr()},"gear")),
+  ...(mo.op?[el("div",{class:"moop"},el("div",{class:"mob"},b("Sin color",!mo.color,()=>{mo.color=0;rr()}),...cols.map(p=>el("button",{class:"libre sw",title:p.nombre,"aria-label":p.nombre,"aria-pressed":mo.color===p.n,style:"background:"+colorDe(p.nombre)[0],onclick:()=>{mo.color=p.n;rr()}}))),
+   el("div",{class:"mob"},b("Strobe",mo.strobe,()=>{mo.strobe=!mo.strobe;pref("moStrobe",mo.strobe?"1":"0");rr()}),b("Láser",mo.laser,()=>{mo.laser=!mo.laser;rr()}),b("Prisma",mo.prisma,()=>{mo.prisma=!mo.prisma;pref("moPrisma",mo.prisma?"1":"0");rr()}),...[[2,"Golpe ½"],[4,"1 compás"],[8,"2"],[16,"4"]].map(([v,t])=>b(t,mo.golpe===v,()=>{mo.golpe=v;pref("moGolpe",v);rr()})),sl))]:[]),
+  fila("Pan",b("Quieto",fijo("pan",0),()=>ejeQuieto("pan",0)),...ejeF("pan"),rg("Abre",0,180,mo.panAmp,v=>{mo.panAmp=v;pref("moPanAmp",v)},"pan")),
+  fila("Tilt",b("Quieto",fijo("tilt",mo.tiltC),()=>ejeQuieto("tilt")),...ejeF("tilt"),rg("Altura",-90,90,mo.tiltC,v=>{mo.tiltC=v;pref("moTilt",v)},"tilt"),rg("Abre",0,90,mo.tiltAmp,v=>{mo.tiltAmp=v;pref("moTiltAmp",v)},"tilt")),
+  fila("Zoom",b("Fino",fijo("zoom",cab.zc??4),()=>ejeQuieto("zoom",cab.zc??4)),b("Abierto",fijo("zoom",cab.za??40),()=>ejeQuieto("zoom",cab.za??40)),...ejeF("zoom",FZ)),
+  fila("Luz",b("Strobe",S.efectos.some(e=>e.tipo==="strobe"&&e.grupos.some(g=>moLuces().includes(g))),strobeYa),b("Ola entre pisos",S.efectos.some(e=>e.tipo==="olazonas"),olaPisos),b("Prisma",h.length>0&&h.every(n=>suyo(n,"prisma")===(cab.pd??50)),prismaYa)),
+  fila("Ritmo",...[[.25,"¼"],[.5,"½"],[1,"1"],[2,"2"],[4,"4"]].map(([v,t])=>b(t,mo.tiem===v,()=>{mo.tiem=v;pref("moTiem",v);moAjusta();rr()},"num")),el("small",{class:"nota",style:"margin:0 0 0 6px"},"tiempos por paso")),
+  fila("Cumple",sp,b("Preparar",0,cumplePrepara),b("¡Ahora!",0,cumpleAhora,"go")));
+ pAhora();estados()}
+$("#mosol").onclick=()=>{const ids=[...new Set([...moLuces(),...moHeads()])];if(ids.length)orden("soltar",{grupos:ids})};
+const cabFig=t=>{const m={abanico:["pan","abanico"],tijeras:["pan","tijeras"],barrido:["pan","barrido"],locura:["pan","locura"],olacab:["tilt","tijeras"],zoomritmo:["zoom","barrido"]}[t];if(m)eje(...m)};
+
 function pCab(){const c=C.cabezas||{},inp=(k,n,t)=>{const i=el("input",{id:"cab_"+k,value:c[k]??"","aria-label":n,style:"max-width:200px",...(t?{type:"number"}:{})});return[el("span",{},n),i]},ch=el("input",{type:"checkbox",id:"cab_lim"});ch.checked=!!C.limitar;
  $("#ajcab").replaceChildren(...inp("pan","Pan"),...inp("tilt","Tilt"),...inp("zoom","Zoom"),...inp("prisma","Prisma"),...inp("zc","Zoom fino (°)",1),...inp("za","Zoom abierto (°)",1),...inp("pd","Prisma dentro",1),...inp("pf","Prisma fuera",1),...inp("ejec","Ejecutores del strobe"),...inp("laser","Ejecutor del láser"),el("span",{},"Destellos"),el("label",{class:"fila"},ch,"Limitar a 3 por segundo"))}
 $("#gcab").onclick=async()=>{const v=k=>$("#cab_"+k).value.trim(),n=k=>+$("#cab_"+k).value;try{C=(await api("config",{limitar:$("#cab_lim").checked,cabezas:{pan:v("pan"),tilt:v("tilt"),zoom:v("zoom"),prisma:v("prisma"),zc:n("zc"),za:n("za"),pd:n("pd"),pf:n("pf"),ejec:v("ejec"),laser:v("laser")}})).config;pCab();pMomentos();aviso("Guardado.",true)}catch(e){aviso(e.message)}};
@@ -2781,7 +2821,7 @@ function qr(t){const N=29,d=[...new TextEncoder().encode(t)];if(d.length>42)retu
 let firmaR="";function pRemoto(r){const f=JSON.stringify(r);if(REM||!r||f===firmaR)return;firmaR=f;$("#rem0").replaceChildren(...(r.activo&&/127\.0\.0\.1/.test(r.url)?[el("p",{class:"nota"},"Este Mac no está en ninguna red. Conéctalo al WiFi o al cable del trabajo.")]:r.activo?[el("p",{style:"margin:0 0 10px"},"Escanea con la cámara y entras directo. El otro equipo debe estar en la misma red que este Mac."),qr(r.url+"/#"+r.pin)||"",el("p",{style:"margin:12px 0 6px"},"O abre ",el("code",{},r.url)," y escribe el PIN:"),el("div",{class:"pin"},r.pin),el("p",{class:"nota"},"Quien vea el código puede manejar las luces: no lo dejes a la vista. La conexión no va cifrada: úsala solo en la red del trabajo, nunca en la de invitados.")]:[]),el("button",{onclick:async()=>{try{pRemoto((await api("remoto",{activo:!r.activo})).remoto)}catch(e){aviso(e.message)}}},r.activo?"Apagar acceso":"Permitir acceso"))}
 /* MIDI: lo alimenta la ventana de la app */
 let mdev=null,apr=null;window.midiListo=d=>{mdev=d;pMidi()};
-const DEST=()=>[["sig","Siguiente look"],["ant","Look anterior"],["atras","Deshacer"],["planb","Luz segura"],["tap","Marcar tempo"],["uno","El 1 es ahora"],["patpara","Parar patrón"],...pats().map(p=>["pat:"+p.id,"Patrón "+p.nombre]),["soltar","Soltar todo"],["tomar","Tomar control (sin preguntar)"],["drop8","Drop en 8 tiempos"],["drop16","Drop en 16 tiempos"],["drop32","Drop en 32 tiempos"],["dropya","Drop ya"],["corte","Negro 1 tiempo"],["mocancel","Cancelar drop"],["olapisos","Ola entre pisos"],["strobe","Strobe"],...EFC.map(([t,n])=>["cab:"+t,"Cabezas: "+n]),["cabpara","Parar cabezas"],["vmas","Efectos más rápidos"],["vmenos","Efectos más lentos"],["auto","Parar automático"],...LUG.filter(z=>idsZ(z,t=>!NOLUZ.test(t)).length).map(z=>["zona:"+z.nombre,"Intensidad de "+z.nombre+" (fader)"]),...C.looks.map(l=>["look:"+l.id,"Look "+l.nombre]),...C.favoritos.map(f=>["fav:"+f.nombre,"Botón "+f.nombre])];
+const DEST=()=>[["sig","Siguiente look"],["ant","Look anterior"],["atras","Deshacer"],["planb","Luz segura"],["tap","Marcar tempo"],["uno","El 1 es ahora"],["patpara","Parar patrón"],...pats().map(p=>["pat:"+p.id,"Patrón "+p.nombre]),["soltar","Soltar todo"],["tomar","Tomar control (sin preguntar)"],["drop8","Drop en 8 tiempos"],["drop16","Drop en 16 tiempos"],["drop32","Drop en 32 tiempos"],["dropya","Drop ya"],["corte","Negro 1 tiempo"],["mocancel","Cancelar drop"],["olapisos","Ola entre pisos"],["strobe","Strobe"],...["pan","tilt","zoom"].flatMap(a=>[["ej:"+a+":quieto",a[0].toUpperCase()+a.slice(1)+": quieto"],...FORM.map(([f,n])=>["ej:"+a+":"+f,a[0].toUpperCase()+a.slice(1)+": "+(a==="zoom"?FZ[f]:n)])]),["cabpara","Parar cabezas"],["vmas","Efectos más rápidos"],["vmenos","Efectos más lentos"],["auto","Parar automático"],...LUG.filter(z=>idsZ(z,t=>!NOLUZ.test(t)).length).map(z=>["zona:"+z.nombre,"Intensidad de "+z.nombre+" (fader)"]),...C.looks.map(l=>["look:"+l.id,"Look "+l.nombre]),...C.favoritos.map(f=>["fav:"+f.nombre,"Botón "+f.nombre])];
 function pMidi(){const m=$("#midimsg"),q=$("#mdest"),v=q.value;m.textContent=mdev===null?"Esta función necesita la ventana nueva de la app: repite una vez el comando de instalación.":mdev.length?"Conectado: "+mdev.join(", ")+". Elige qué controlar, pulsa Asignar y mueve un control.":"No veo ningún controlador. Conéctalo por USB y ponlo en modo MIDI.";$("#midiadd").style.display=mdev&&mdev.length?"":"none";
  q.replaceChildren(...DEST().map(([k,n])=>el("option",{value:k},n)));if(v)q.value=v;$("#mapr").textContent=apr?"Mueve el control…":"Asignar control";const N=Object.fromEntries(DEST());
  $("#mlista").replaceChildren(...Object.entries(C.midi||{}).map(([k,d])=>el("div",{class:"it"},el("b",{},N[d]||"Ya no existe"),el("small",{},"Control "+k),el("button",{class:"chi lim",onclick:()=>{const x={...C.midi};delete x[k];guardaM(x)}},"Quitar"))))}
@@ -2790,7 +2830,7 @@ $("#mapr").onclick=()=>{apr=apr?null:$("#mdest").value;pMidi()};
 window.midi=(s,n,v)=>{const suelto=(s&240)===128||(s&240)===144&&!v,k=((s&240)===128?s+16:s)+":"+n;if(apr){if(suelto)return;const d=apr;apr=null;return guardaM({...C.midi,[k]:d})}const d=(C.midi||{})[k];if(!d||E.estado!=="conectado")return;const x=d.slice(d.indexOf(":")+1);
  if(d.startsWith("zona:")){const z=LUG.find(z=>z.nombre===x);if(z)suave("z"+x,"poner",{grupos:idsZ(z,t=>!NOLUZ.test(t)),attr:"dim",val:Math.round(v/127*100)});return}
  if(d.startsWith("fav:")){const f=C.favoritos.find(f=>f.nombre===x);if(!f)return;if(/l[aá]ser/i.test(f.nombre))return suelto||aviso("El láser solo se prende con el mouse.",true);if(f.modo==="hold")return suelto?suelta():aprieta(document.createElement("i"),f.ejec);if(suelto||!v)return;return f.modo==="onoff"?manda("Go Executor "+f.ejec):f.confirmar||PELIGRO.test(f.cmd)?aviso("Ese botón pide confirmar: lánzalo con el mouse.",true):manda(f.cmd)}
- if(suelto||!v)return;if(d==="tap")return tap();if(d==="sig")return paso(1,true);if(d==="uno")return orden("uno",{});if(d==="patpara")return paraPat();if(d.startsWith("pat:")){const p=pats().find(p=>"pat:"+p.id===d);return p&&(patVa()===p.id?paraPat():lanzaPat(p))}if(d==="ant")return paso(-1,true);if(d==="planb")return planB();if(d==="atras")return S.atras&&S.atras.some(esLaser)?aviso("Eso tiene láser: deshazlo con el mouse.",true):orden("deshacer");if(d==="soltar")return orden("soltar",{});if(d==="tomar")return orden("tomar",{});{const m=d.match(/^drop(\d+|ya)$/);if(m)return lanzaDrop(m[1]==="ya"?0:+m[1],true)}if(d==="corte")return corteYa();if(d==="mocancel")return orden("momento",{accion:"parar"});if(d==="olapisos")return olaPisos();if(d==="strobe")return strobeYa();if(d==="cabpara")return $("#mocabp").onclick();if(d.startsWith("cab:"))return cabFig(d.slice(4));if(d==="vmas")return orden("vel",{paso:1});if(d==="vmenos")return orden("vel",{paso:-1});if(d==="auto")return orden("auto",{});const l=C.looks.find(l=>l.id===x);if(l)lookLaser(l)?aviso("Ese look tiene láser: lánzalo con el mouse.",true):S.look===l.id?orden("soltar",{}):orden("look",{...l,suave:+PREF.suave})};
+ if(suelto||!v)return;if(d==="tap")return tap();if(d==="sig")return paso(1,true);if(d==="uno")return orden("uno",{});if(d==="patpara")return paraPat();if(d.startsWith("pat:")){const p=pats().find(p=>"pat:"+p.id===d);return p&&(patVa()===p.id?paraPat():lanzaPat(p))}if(d==="ant")return paso(-1,true);if(d==="planb")return planB();if(d==="atras")return S.atras&&S.atras.some(esLaser)?aviso("Eso tiene láser: deshazlo con el mouse.",true):orden("deshacer");if(d==="soltar")return orden("soltar",{});if(d==="tomar")return orden("tomar",{});{const m=d.match(/^drop(\d+|ya)$/);if(m)return lanzaDrop(m[1]==="ya"?0:+m[1],true)}if(d==="corte")return corteYa();if(d==="mocancel")return orden("momento",{accion:"parar"});if(d==="olapisos")return olaPisos();if(d==="strobe")return strobeYa();if(d==="cabpara"){const h=moHeads();return S.efectos.filter(e=>CABS.includes(e.tipo)&&e.grupos.some(g=>h.includes(g))).forEach(e=>orden("parar",{id:e.id}))}if(d.startsWith("cab:"))return cabFig(d.slice(4));if(d.startsWith("ej:")){const[,a,f]=d.split(":");return f==="quieto"?ejeQuieto(a,a==="zoom"?(C.cabezas||{}).zc:undefined):eje(a,f)}if(d==="vmas")return orden("vel",{paso:1});if(d==="vmenos")return orden("vel",{paso:-1});if(d==="auto")return orden("auto",{});const l=C.looks.find(l=>l.id===x);if(l)lookLaser(l)?aviso("Ese look tiene láser: lánzalo con el mouse.",true):S.look===l.id?orden("soltar",{}):orden("look",{...l,suave:+PREF.suave})};
 /* comandos */
 const hist=[];let hi=0;$("#cmd").addEventListener("paste",e=>{const t=(e.clipboardData.getData("text")||"").split(/[\r\n]+/).map(x=>x.trim()).filter(Boolean);if(t.length<2)return;e.preventDefault();if(confirm("¿Enviar estos "+t.length+" comandos, uno por uno?\n\n"+t.join("\n")))t.forEach(c=>{hist.push(c);manda(c)});hi=hist.length});$("#fcmd").onsubmit=e=>{e.preventDefault();const c=$("#cmd").value.trim();if(c&&corre(c)){hist.push(c);hi=hist.length;$("#cmd").value=""}};
 $("#cmd").onkeydown=e=>{if(e.key==="ArrowUp"&&hi>0){e.preventDefault();$("#cmd").value=hist[--hi]}else if(e.key==="ArrowDown"&&hi<hist.length){e.preventDefault();$("#cmd").value=hist[++hi]||""}};

@@ -188,6 +188,21 @@ class Pruebas(unittest.TestCase):
         self.api("poner", {"grupos": [-204], "attr": "pan", "val": -30})
         self.espera(lambda: 'Attribute "Pan" At -30' in self.ma.recibido)
 
+    def test_ejes_por_separado(self):
+        self.abrir(); self.conectar()
+        self.api("bpm", {"bpm": 240})
+        b = [[-201, -202], [-203]]
+        p = self.api("efecto", {"tipo": "eje", "eje": "pan", "forma": "tijeras", "bloques": b, "tiempos": 1, "amp": 50})["escena"]["efectos"][0]
+        self.api("efecto", {"tipo": "eje", "eje": "tilt", "forma": "barrido", "bloques": b, "tiempos": 1, "centro": 30, "amp": 10})
+        self.api("efecto", {"tipo": "eje", "eje": "zoom", "forma": "barrido", "bloques": b, "tiempos": 1})
+        self.espera(lambda: {'Attribute "Pan" At -50 Thru 50', 'Attribute "Tilt" At 20', 'Attribute "Tilt" At 40',
+                             'Attribute "Zoom" At 4', 'Attribute "Zoom" At 40'} <= set(self.ma.recibido))
+        e = self.api("efecto", {"tipo": "eje", "eje": "pan", "forma": "abanico", "bloques": b, "tiempos": 1, "amp": 50, "id": p["id"]})["escena"]["efectos"]
+        self.assertEqual(len(e), 3)
+        self.assertEqual(next(x for x in e if x["id"] == p["id"])["forma"], "abanico")
+        with self.assertRaises(urllib.error.HTTPError):
+            self.api("efecto", {"tipo": "eje", "eje": "color", "forma": "abanico", "bloques": b})
+
     def test_drop_con_cuenta(self):
         self.abrir(); self.conectar()
         self.api("bpm", {"bpm": 240})
