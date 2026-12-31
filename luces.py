@@ -31,7 +31,7 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "7.0.0"
+VERSION = "7.0.1"
 REPO = "Brainwasher77/adc-dmx"
 PUERTO_WEB = int(os.environ.get("LUCES_PUERTO", "8765"))
 PUERTO_MA = 30000
@@ -2334,7 +2334,8 @@ footer{grid-area:f;grid-column:auto!important;border-top:0!important;border-bott
 .padsg{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:8px}
 .padsg>button,.pad{min-height:78px;border-radius:12px;display:flex;flex-direction:column;justify-content:space-between;align-items:flex-start;text-align:left;padding:10px 12px;gap:6px}
 .pad b{font-size:14px}.pad small{color:var(--s);font-size:11.5px;font-family:inherit}
-footer .bl,footer #gml{display:none}footer #gm{width:120px!important;flex:none!important}footer #negro{min-width:0!important;width:auto!important;padding:6px 14px}@media(min-width:1100px){footer{flex-wrap:nowrap}}footer #tap{white-space:nowrap}
+footer .bl,footer #gml{display:none}footer .acc{gap:10px;flex-wrap:nowrap}footer #gm{width:120px!important;flex:none!important}footer #negro{min-width:0!important;width:auto!important;padding:6px 14px}@media(min-width:1420px){footer{flex-wrap:nowrap}}
+@media(max-width:1419px) and (min-width:641px){body{grid-template:"h" auto "f" auto "m" minmax(0,1fr)/minmax(0,1fr)!important}#cab0{border-bottom:0}#cab0 #est{margin-left:auto}footer{justify-content:flex-start;flex-wrap:wrap!important;row-gap:8px!important;padding-top:4px!important}footer .acc{margin-left:auto}}footer #tap{white-space:nowrap}
 .pad[aria-pressed=true]{background:var(--m2);box-shadow:inset 0 0 0 1.5px var(--m)}
 .pad.go{box-shadow:inset 0 0 0 1.5px var(--v)}.pad.go b{color:var(--v)}
 .pad.peligro{box-shadow:inset 0 0 0 1.5px var(--r)}.pad.peligro b{color:#ffb3b3}
@@ -2347,7 +2348,7 @@ footer .bl,footer #gml{display:none}footer #gm{width:120px!important;flex:none!i
 #aire .it .vx{display:flex;gap:2px}#aire .it .vx button{min-height:28px;padding:2px 7px;font:600 12px var(--mono)}
 #aire .it.mo{background:#ace77514;border-radius:10px;padding:6px 10px}#aire .it.mo b{color:var(--v)}
 @media(max-width:1100px){#crear .crear{grid-template-columns:minmax(0,1fr)!important;grid-template-areas:"m" "d" "k" "a" "p"}.padsg{grid-template-columns:repeat(4,minmax(0,1fr))}.salaf{flex-direction:column}.otros{flex-direction:row;flex-wrap:wrap}.otro{flex:1 1 200px}}
-@media(max-width:640px){body{grid-template:"h" auto "m" minmax(0,1fr) "f" auto/minmax(0,1fr)!important}footer{border-top:1px solid var(--l)!important;border-bottom:0;justify-content:flex-start}#cab0{padding:6px 10px;gap:8px}#cab0 h1{font-size:15px}#modos button{padding:6px 9px;font-size:13px}#cab0 #est span{display:none}#cab0 #est{margin-left:auto}#sub{margin:-4px 0 12px}.padsg{grid-template-columns:repeat(2,minmax(0,1fr))}#pulso{display:none}.uno .plano{max-width:100%}footer #bpm{min-width:58px;flex:none}footer #oir{white-space:nowrap}.otros h4{flex-basis:100%}}
+@media(max-width:640px){body{grid-template:"h" auto "m" minmax(0,1fr) "f" auto/minmax(0,1fr)!important}footer{border-top:1px solid var(--l)!important;border-bottom:0;justify-content:flex-start}#cab0{padding:6px 10px;gap:8px}#cab0 h1{font-size:15px}#modos button{padding:6px 9px;font-size:13px}#cab0 #est span{display:none}#cab0 #est{margin-left:auto}#sub{margin:-4px 0 12px}.padsg{grid-template-columns:repeat(2,minmax(0,1fr))}#pulso{display:none}.uno .plano{max-width:100%}footer .acc{flex-basis:100%;margin:0}footer #bpm{min-width:58px;flex:none}footer #oir{white-space:nowrap}.otros h4{flex-basis:100%}}
 </style></head><body class="des"><div id="entra"><form id="fpin"><h1 style="font:700 22px var(--mono);margin:0">ADC<span style="color:var(--m)">-DMX</span></h1><label for="pin">Escribe el PIN que muestra la app del Mac, en Ajustes</label><input id="pin" inputmode="numeric" maxlength="6" autocomplete="off"><button class="pri">Entrar</button><p id="pinmsg" role="alert" style="margin:0;color:var(--r)"></p></form></div>
 <header id="cab0"><h1>ADC<b>-DMX</b></h1><div id="modos" role="tablist" aria-label="Modo"><button role="tab" data-m="show">Show</button><button role="tab" data-m="prog">Programar</button><button role="tab" class="solo" data-m="patch">Patch</button></div><button id="nueva" class="pri" style="display:none"></button><div id="est" role="status"><i></i><span>Sin conexión</span></div></header>
 <main>
@@ -2424,7 +2425,7 @@ footer .bl,footer #gml{display:none}footer #gm{width:120px!important;flex:none!i
 <div id="aviso" role="alert"></div>
 <footer><div id="pulso" aria-hidden="true"><i></i><i></i><i></i><i></i></div><div class="fila"><span id="luzb"></span><input id="bpm" type="number" min="30" max="240" value="120" aria-label="Tempo en BPM"><label class="bl" for="bpm">BPM</label><button id="tap" title="Marcar el tempo a mano (tecla T)">Tap</button><button id="oir" class="solo" aria-pressed="false" title="Sigue el tempo con el micrófono. No graba nada">Oír música</button><div id="velc" class="fila" role="group" aria-label="Velocidad de los efectos"><button id="vmenos" class="libre" title="Efectos más lentos (tecla ,)" aria-label="Más lento">−</button><span id="vel" title="Velocidad de los efectos">Vel. 1×</span><button id="vmas" class="libre" title="Efectos más rápidos (tecla .)" aria-label="Más rápido">+</button></div></div>
 <div id="gmc" class="fila"><label id="gml">Grand Master</label><div id="gm" class="fad h cerrado"></div><button id="seguro" aria-pressed="false" title="Seguro del Grand Master"></button></div>
-<button id="tomar" title="Apaga lo que corre en la consola y deja mandar solo a la app">Tomar control</button><button id="soltar2" title="Quita todo lo que puso la app y vuelve al show">Soltar todo</button><button id="negro" title="Mantén apretado para apagar todo"><i></i><span>Apagón</span></button></footer>
+<div class="fila acc"><button id="tomar" title="Apaga lo que corre en la consola y deja mandar solo a la app">Tomar control</button><button id="soltar2" title="Quita todo lo que puso la app y vuelve al show">Soltar todo</button><button id="negro" title="Mantén apretado para apagar todo"><i></i><span>Apagón</span></button></div></footer>
 <script>
 let TOKEN="__TOKEN__";const REM=__REMOTA__,$=q=>document.querySelector(q),$$=q=>[...document.querySelectorAll(q)];
 const ZONAS=[["Todo",/\btodo|\ball\b/i],["Infierno",/infierno/i],["Purgatorio",/purga|royal|absolut/i],["Cielo",/cielo|ni[nñ]os/i],["Paraíso",/para[ií]so/i],["Inframundo",/inframundo/i],["Tierra",/tierra/i],["Cabina DJ",/cabina|\bdj\b/i],["Escaleras",/escalera/i],["Humo y láser",/humo|l[aá]ser|haze|smoke/i]];
